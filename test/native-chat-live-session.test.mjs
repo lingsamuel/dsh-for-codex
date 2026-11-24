@@ -8,6 +8,7 @@ import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
 
 const storeModule = `data:text/javascript,${encodeURIComponent(`
+  export function defineStore() { throw new Error('此测试只装配无 DOM 的 DSH 消费者') }
   export function notifySubscribers(listeners) { for (const notify of [...listeners]) notify() }
   export function createSnapshotStore(initial) {
     let value = initial
@@ -48,9 +49,10 @@ const hook = registerHooks({
     return { format: 'module', shortCircuit: true, source: code }
   },
 })
+const { provideSessionSource } = await import('../src/client/native-dsh/session-source.jsx')
 const { createCodexHistory } = await import('../src/client/native-dsh/session-events.js')
 const { createSessionInput } = await import('../src/client/native-dsh/session-input.js')
-const { provideCodexControllers } = await import('../src/client/native-dsh/controllers.js')
+const { createCodexControllers } = await import('../src/client/native-dsh/controllers.js')
 const { createHistoryCatalog } = await import('../src/client/catalog.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
@@ -61,6 +63,12 @@ const { zh: subagentCopy } = await import('@deepseek-ai/dsh-client-ui-subagent/s
 hook.deregister()
 const { createSnapshotStore } = await import(storeModule)
 const { mockOpenLiveWatch } = await import(liveWatchModule)
+
+function provideCodexControllers(ctx, catalog) {
+  const controllers = createCodexControllers(ctx, catalog)
+  provideSessionSource(ctx, controllers)
+  controllers.start()
+}
 
 function mockTransport(t, sources = []) {
   const original = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch }
@@ -1472,22 +1480,136 @@ test('长轮次逐条接收工具结果时只转换新增条目', async t => {
   }
 })
 
-test('取消补录后的无时间戳条目增量进入实际 DSH 组装器', async t => {
-  const root = '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation'
-  const assembly = fileURLToPath(import.meta.resolve(`${root}/assembly.ts`))
-  const assembler = fileURLToPath(import.meta.resolve(`${root}/assembler.ts`))
-  // 加载依赖包的原生组装器和绑定，复用测试的快照 Store，无需启动浏览器。
+// 加载依赖包的原生组件，复用测试的快照 Store，无需启动浏览器。
+async function loadDshAssembly(sources) {
+  const modules = Object.entries(sources).map(([source, names]) =>
+    `export { ${names} } from ${JSON.stringify(fileURLToPath(import.meta.resolve('@deepseek-ai/' + source)))}`)
   const { outputFiles } = await build({
-    stdin: { contents: `export { UiConversation } from ${JSON.stringify(assembly)};
-      export { ConversationNodeAssembler } from ${JSON.stringify(assembler)};
-      export { Context } from '@deepseek-ai/cordis'`, resolveDir: process.cwd() },
+    stdin: { contents: [`export { Context } from '@deepseek-ai/cordis'`, ...modules].join('\n'), resolveDir: process.cwd() },
     bundle: true, write: false, format: 'esm', platform: 'node',
     plugins: [{ name: 'snapshot-store', setup(builder) {
       builder.onResolve({ filter: /^@deepseek-ai\/dsh-client-store$/ }, () => ({ path: storeModule, external: true }))
     } }],
   })
-  const { Context, UiConversation, ConversationNodeAssembler } = await import(
-    `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`)
+  const bundle = outputFiles[0].text + '\n//# sourceURL=dsh-assembly-test.mjs'
+  return import(`data:text/javascript;base64,${Buffer.from(bundle).toString('base64')}`)
+}
+
+test('DSH 基座用独立会话来源列出、打开、显示消息和发送', async t => {
+  const { Context, UiWorkspaceService, deriveGroups, UiConversation, ConversationController, ComposerBlockRegistry,
+    MutableSessionEventSource, registerMessageConversationNode, registerChatConversationView } = await loadDshAssembly({
+    'dsh-client-ui-workspace/src/client/navigation.ts': 'UiWorkspaceService',
+    'dsh-client-ui-workspace/src/client/tree.ts': 'deriveGroups',
+    'dsh-client-ui-conversation/src/client/conversation/assembly.ts': 'UiConversation',
+    'dsh-client-ui-conversation/src/client/service.ts': 'ConversationController',
+    'dsh-client-ui-conversation/src/client/input/blocks.ts': 'ComposerBlockRegistry',
+    'dsh-api-session-controller/src/client/contract/events.ts': 'MutableSessionEventSource',
+    'dsh-client-ui-chat/src/client/conversation-nodes/message.ts': 'registerMessageConversationNode',
+    'dsh-client-ui-chat/src/client/conversation-nodes/chat-snapshot-builder.ts': 'registerChatConversationView',
+  })
+  const requests = t.mock.method(globalThis, 'fetch', url => { throw new Error(`意外的网络请求 ${url}`) })
+  const retained = createSnapshotStore({ referenceCount: 0, retainedBy: {}, retainedFacets: {} })
+  const root = new Context()
+  const page = root.plugin(() => {})
+  t.after(async () => {
+    await page.dispose()
+    assert.equal(retained.getSnapshot().referenceCount, 0)
+  })
+  await page
+  const ctx = page.ctx
+  const sessionId = 'fixture-session'
+  const workspaceId = 'fixture-workspace'
+  const cwd = '/fixture'
+  const title = '独立来源会话'
+  const createdAt = new Date(1000).toISOString()
+  const list = createSnapshotStore({ phase: 'pending', ids: [sessionId], projectionsBySession: {},
+    byId: { [sessionId]: { id: sessionId, title, displayTitle: title, cwd, blank: false, running: false,
+      retainedBy: {}, updatedAt: 1000 } } })
+  const workspaces = { list: createSnapshotStore({ phase: 'ready', state: 'idle', error: null,
+    archivedSessionIds: [], pinnedSessionIds: [],
+    items: [{ workspaceId, path: cwd, title: '夹具工作区', sessionIds: [sessionId], createdAt, updatedAt: createdAt }] }) }
+  const eventSource = new MutableSessionEventSource()
+  const requestId = 'fixture-request'
+  const submissions = []
+  const scopeId = Symbol('fixture session')
+  const sessionCtx = ctx.extend({ [scopeId]: sessionId })
+  const session = {
+    sessionId,
+    beginSubmission({ text, mode, attachments }) {
+      submissions.push({ type: 'beginSubmission', sessionId: this.sessionId, text, mode, attachments })
+      return { requestId, abandon: () => assert.fail('普通文本提交不应放弃回显') }
+    },
+    async prompt(content, mode, _signal, id) {
+      submissions.push({ type: 'prompt', sessionId: this.sessionId, content, mode, requestId: id })
+      return { ok: true, value: { accepted: true } }
+    },
+  }
+  const binding = { sessionId, session, eventSource, ctx: sessionCtx }
+  let current
+  const sessions = {
+    list,
+    binding: id => current?.sessionId === id ? current : undefined,
+    scopeOf: scope => scope[scopeId],
+    retainInfo: () => retained,
+    subagentAddress: () => undefined,
+    retain(id, { source, facets }) {
+      assert.equal(id, sessionId)
+      current = binding
+      retained.set({ referenceCount: 1, retainedBy: { [source]: 1 }, retainedFacets: { conversation: Number(facets.conversation) } })
+      const release = () => {
+        current = undefined
+        retained.set({ referenceCount: 0, retainedBy: {}, retainedFacets: {} })
+      }
+      return { sessionId, binding, ready: Promise.resolve(binding), release, [Symbol.dispose]: release }
+    },
+  }
+
+  provideSessionSource(ctx, { sessions, workspaces })
+  const status = createSnapshotStore(new Map())
+  ctx.provide('layout', { selectPanel() {} })
+  ctx.provide('uiSession', { sessionStatus: status })
+  const navigation = new UiWorkspaceService(ctx, {}, ctx.get('workspaces'), ctx.get('sessions'), {}, () => {}, createSnapshotStore(0))
+  const conversation = new UiConversation(ctx, ctx.get('sessions'))
+  registerMessageConversationNode(ctx)
+  registerChatConversationView(ctx)
+  new ConversationController(ctx, { blocks: new ComposerBlockRegistry(), maxConcurrentFileUploads: createSnapshotStore(undefined) })
+
+  const workspaceSnapshot = ctx.get('workspaces').list.getSnapshot()
+  const [group] = deriveGroups(ctx.get('sessions').list.getSnapshot(), workspaceSnapshot.items,
+    { ...workspaceSnapshot, archivedFilter: 'default' }, status.getSnapshot(), { expandedGroups: [workspaceId] })
+  assert.equal(group.label, '夹具工作区')
+  const [row] = group.sessions
+  assert.deepEqual([row.id, row.title], [sessionId, title])
+  navigation.openSession(row.id)
+  list.set({ ...list.getSnapshot(), phase: 'ready' })
+  const opened = ctx.get('sessions').binding(row.id)
+  assert.strictEqual(opened, binding)
+
+  const chat = conversation.binding(row.id)
+  chat.activate('chat')
+  const message = { type: 'text', text: '来自夹具事件流' }
+  eventSource.append({ type: 'event', event: { seq: 1, time: 1000,
+    type: 'turn/start', data: { turn: 1 } } })
+  eventSource.append({ type: 'event', event: { seq: 2, time: 1001,
+    type: 'user/message', surfaceOp: 'append', data: { id: 'fixture-message', role: 'user', source: { kind: 'user' }, content: [message] } } })
+  const view = chat.target('chat').getSnapshot()
+  assert.deepEqual(view.order.map(key => view.nodes.get(key).data.content), [[message]])
+
+  const input = '发回同一会话'
+  const outcome = await opened.ctx.conversation.sendSession(opened.session, input, [], 'queue')
+  assert.deepEqual(outcome, { kind: 'success' })
+  assert.deepEqual(submissions, [
+    { type: 'beginSubmission', sessionId, text: input, mode: 'queue', attachments: [] },
+    { type: 'prompt', sessionId, content: [{ type: 'text', text: input }], mode: 'queue', requestId },
+  ])
+  assert.equal(requests.mock.callCount(), 0)
+})
+
+test('取消补录后的无时间戳条目增量进入实际 DSH 组装器', async t => {
+  const { Context, UiConversation, ConversationNodeAssembler } = await loadDshAssembly({
+    'dsh-client-ui-conversation/src/client/conversation/assembly.ts': 'UiConversation',
+    'dsh-client-ui-conversation/src/client/conversation/assembler.ts': 'ConversationNodeAssembler',
+  })
   const source = mockTransport(t)
   const { replaceWindow, append } = ConversationNodeAssembler.prototype
   let replayed = 0

@@ -81,8 +81,8 @@ function codexBinding(ctx, thread, catalog, modelDrafts, permissionDrafts, workt
   }
 }
 
-/** 为 DSH 提供 Codex 会话与工作区控制器。选择与保留引用都留在当前页面。 */
-export function provideCodexControllers(ctx, catalog, withForkFeedback, moveSidebarTerminals) {
+/** 构造 Codex 的 DSH 控制器。注册完成后再接续导航，避免原生恢复先读到未初始化的目录。 */
+export function createCodexControllers(ctx, catalog, withForkFeedback, moveSidebarTerminals) {
   const savedDrafts = readLocalSessions()
   const localSessions = createSnapshotStore(savedDrafts.map(localThread))
   const worktreeDrafts = createSnapshotStore(new Map(savedDrafts.filter(draft => draft.worktree).map(draft => [draft.id, draft.worktree])))
@@ -345,54 +345,54 @@ export function provideCodexControllers(ctx, catalog, withForkFeedback, moveSide
     unpinSession: threadId => writeThreadAction({ threadId, action: 'pin', pinned: false }),
   }
 
-  ctx.provide('sessions', sessions)
-  ctx.provide('workspaces', workspaces)
-  ctx.effect(() => projected.subscribe(syncSessions))
-  ctx.effect(() => ctx.slots.subscribe(workspaceSlot, syncManualOrder))
-  ctx.inject(['uiWorkspace', 'layout'], scope => {
-    scope.effect(() => {
-      const currentNavigation = scope.uiWorkspace
-      navigation = currentNavigation
-      let startupBinding
-      const finishStartup = () => {
-        startupBinding = undefined
-        startupReady.set(true)
-      }
-      function reconcile() {
-        const { busy, selected, threads, childThreads } = catalog.store.getSnapshot()
-        // 启动期间原生目录也可能移除当前会话，不能继续等待它的历史。
-        if (startupBinding && selected?.id !== startupBinding.sessionId) finishStartup()
-        if (initialization === 'ready' && selected && !localSession(selected.id) && !childThreads[selected.id]
-          && !threads.some(thread => thread.id === selected.id)) {
-          const next = threads.find(thread => !thread.archived)
-          if (next) scope.uiWorkspace.openSession(next.id)
-          else scope.uiWorkspace.clearMain()
-          return
+  function start() {
+    ctx.effect(() => projected.subscribe(syncSessions))
+    ctx.effect(() => ctx.slots.subscribe(workspaceSlot, syncManualOrder))
+    ctx.inject(['uiWorkspace', 'layout'], scope => {
+      scope.effect(() => {
+        const currentNavigation = scope.uiWorkspace
+        navigation = currentNavigation
+        let startupBinding
+        const finishStartup = () => {
+          startupBinding = undefined
+          startupReady.set(true)
         }
-        if (initialization !== 'waiting' || busy) return
-        // DSH 自己保存上次选中的会话，包括只留草稿的空白会话。
-        initialization = 'opening'
-        const saved = currentNavigation.selection?.getSnapshot()?.sessionId
-        const thread = selected ?? localSession(saved) ?? threads.find(thread => thread.id === saved)
-          ?? threads.find(thread => !thread.archived && !thread.blank) ?? threads[0]
-        // 原生启动恢复会保留全局面板。只有会话占据主栏时，才主动揭示初始会话。
-        const activePanelId = scope.layout?.panelInfo.getSnapshot().activePanelId
-        if (thread && !activePanelId) currentNavigation.openSession(thread.id)
-        initialization = 'ready'
-        syncSessions()
-        // 主视图引用已经启动历史读取。空目录或全局面板可以立即显示。
-        startupBinding = activePanelId ? undefined : bindings.get(catalog.store.getSnapshot().selected?.id)?.binding
-        if (startupBinding) void startupBinding.ready.then(finishStartup)
-        else finishStartup()
-      }
-      reconcile()
-      const stop = catalog.store.subscribe(reconcile)
-      return () => {
-        stop()
-        if (navigation === currentNavigation) navigation = undefined
-      }
+        function reconcile() {
+          const { busy, selected, threads, childThreads } = catalog.store.getSnapshot()
+          // 启动期间原生目录也可能移除当前会话，不能继续等待它的历史。
+          if (startupBinding && selected?.id !== startupBinding.sessionId) finishStartup()
+          if (initialization === 'ready' && selected && !localSession(selected.id) && !childThreads[selected.id]
+            && !threads.some(thread => thread.id === selected.id)) {
+            const next = threads.find(thread => !thread.archived)
+            if (next) scope.uiWorkspace.openSession(next.id)
+            else scope.uiWorkspace.clearMain()
+            return
+          }
+          if (initialization !== 'waiting' || busy) return
+          // DSH 自己保存上次选中的会话，包括只留草稿的空白会话。
+          initialization = 'opening'
+          const saved = currentNavigation.selection?.getSnapshot()?.sessionId
+          const thread = selected ?? localSession(saved) ?? threads.find(thread => thread.id === saved)
+            ?? threads.find(thread => !thread.archived && !thread.blank) ?? threads[0]
+          // 原生启动恢复会保留全局面板。只有会话占据主栏时，才主动揭示初始会话。
+          const activePanelId = scope.layout?.panelInfo.getSnapshot().activePanelId
+          if (thread && !activePanelId) currentNavigation.openSession(thread.id)
+          initialization = 'ready'
+          syncSessions()
+          // 主视图引用已经启动历史读取。空目录或全局面板可以立即显示。
+          startupBinding = activePanelId ? undefined : bindings.get(catalog.store.getSnapshot().selected?.id)?.binding
+          if (startupBinding) void startupBinding.ready.then(finishStartup)
+          else finishStartup()
+        }
+        reconcile()
+        const stop = catalog.store.subscribe(reconcile)
+        return () => {
+          stop()
+          if (navigation === currentNavigation) navigation = undefined
+        }
+      })
     })
-  })
+  }
 
   async function deleteSession(threadId) {
     if (localSession(threadId)) {
@@ -403,5 +403,5 @@ export function provideCodexControllers(ctx, catalog, withForkFeedback, moveSide
     await writeThreadAction({ threadId, action: 'delete' })
     catalog.removeThread(threadId)
   }
-  return { deleteSession, startupReady }
+  return { sessions, workspaces, startupReady, start, deleteSession }
 }

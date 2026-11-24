@@ -23,6 +23,45 @@
 
 阶段零单独交付。通过功能回归与基座独立验收后，才能进入同页混排与 ACP 接入。
 
+### 阶段零拆分边界
+
+- **浏览器基座**注册来源提供的 DSH `sessions`、`workspaces`，复用原生侧栏、导航、会话组件和加载界面。会话绑定直接提供 DSH `SessionEventSource`。加载界面读取来源的就绪快照。由浏览器入口装配基座和适配器，基座模块仅依赖 DSH 客户端组件与契约。
+- **浏览器 Codex 适配器**构造上述服务。Codex 项目和线程投影、首次会话选择与就绪顺序、草稿与首发交接、历史和 SSE 引用、输入与队列以及 Codex 专属控件均由该适配器装配。保留主视图、最近会话和草稿引用的各自生命周期，最后一个实时引用释放时断开流，最后一个引用释放时销毁绑定。
+- **Host 装配入口**持有 DSH 插件作用域、同源路由注册和现有独立或共存模式配置。**Codex Host 适配器**在此作用域内装配 App Server、目录与历史、队列、交互请求、附件、工作区文件、终端、设置和定时投递。动态模块仍由现有 DSH loader 加载。一次装配共用同一个提交队列，定时投递、会话写入和草稿终端依此维持现有顺序。历史流、交互回复和队列回读继续共享各自的桥接实例。
+- **入口分工**由当前插件入口完成。极简页和共存的 `?mode=codex` 使用同一套 Codex 装配，共存的 `?mode=dsh` 继续由官方 DSH 控制器装配。保留热装与热更新的模式判定，在当前页已有原生控制器时沿用该控制器。来源混排、同页操作路由和 ACP 在后续阶段交付。
+
+### 阶段零兼容基线
+
+以 `68732a6`、插件 `0.1.4`、DSH `0.2.3-alpha.2` 为基线。源码极简入口用 `npm start -- --no-open`，默认读取项目内 `.runtime/dsh`。已安装的极简和共存入口用同一个 `dsh-for-codex` 插件 ID，分别从包内 `profile/cordis.patch.yml` 和 `profile/web-mode.yml` 装配。验收用隔离的 `DSH_HOME`、Profile 和浏览器上下文，沿用旧基线先写入的数据和同一个浏览器地址。
+
+| 数据或入口 | 兼容要求 |
+| --- | --- |
+| 安装与导航 | 沿用两个包的配置、Host 和客户端导出、同源 URL、`?mode=`、热更新和 `codex:` 文件作用域。极简入口由现有 `sessionPersistence.stat` 桥接目录，共存页保持原生 DSH 文件请求的解析路径。 |
+| 项目与会话 | 沿用 Codex 原生项目和线程 ID、历史和队列。目录缓存继续使用现有 Profile 根或 `DSH_CODEX_CACHE_DIR`。极简与共存入口使用现有 DSH 的浏览器存储作用域。 |
+| 草稿与选择 | `dsh.codex.local-sessions` 与 `web-new-*` 继续保存占位身份。正文、当前会话和终端使用原生 DSH 存储，共存 Codex 页继续使用现有键映射。 |
+| 偏好与定时任务 | 共存模式读取 `<profile.dir>/dsh-codex/web-mode.json`。模型、权限、历史和标题偏好沿用各自的现有路径和格式。Codex 定时任务继续读取同一 Profile 的 `codex_schedule_*` 存储域，任务生命周期随 Host。 |
+
+### 阶段零回归清单
+
+拆分前 `npm test` 通过 409 项。用 `npm run package:plugin` 构建并分别安装到隔离 Profile，浏览器已验证极简 Codex、共存 DSH 和共存 Codex 三个入口完成启动。共存页先用 DSH 启动链接完成鉴权，再访问带 `?mode=` 的地址。共享 App Server `0.172.0` 已连接，以只读接口对同一个未加载的原生会话读出两页，轮次互不重复，读取后原生状态仍为 `notLoaded`。旧 Profile 升级和真实 CLI 同轮交互按下表验收。
+
+| 场景 | 现有覆盖与现场验收 |
+| --- | --- |
+| 极简与共存、旧 Profile | 复用 `profile-launch`、`web-modes`、`web-mode-controls`。基线先留下会话、草稿、偏好和禁用的定时任务，升级两种包后打开极简页和共存的两种页面，逐项读回。 |
+| 历史和同轮操作 | 复用 `history`、`adaptive-history`、`live-history`、`native-chat-live-session`、`question-bridge`。用真实 CLI 的专用验收会话核对分页前后状态、活动轮次和审批或问答 ID，并核对发送、插话、队列编辑和停止的原生结果。 |
+| 项目、会话、搜索与导出 | 复用 `native-dsh-workspaces`、`archived-search` 和 `history`。用原生项目与会话清单核对分组、管理操作、搜索定位和导出的历史内容。 |
+| 附件、文件与终端 | 复用 `draft-attachment`、`file-references`、`sidebar-terminals`、`worktrees`。在两个入口分别核对文件作用域和终端目录，检查草稿首发之后的终端关联。 |
+| 模型、权限、技能、插件与 MCP | 复用 `history`、`permissions`、`native-dsh-skills`、`codex-capabilities`。确认设置读取、原生对象身份和操作回执，写入操作使用测试会话或现有夹具。 |
+| 定时投递 | 复用 `codex-schedule` 的持久化及回执丢失场景。旧 Profile 核对任务可读，用专用测试任务核对原生入队记录。 |
+| 基座独立装配 | 复用 `native-chat-live-session` 中装配实际 DSH 会话组件的方式。只注入 DSH 快照、会话绑定和 `MutableSessionEventSource`，经 DSH 导航和会话提交入口验证列出、打开、事件展示和输入到达同一夹具会话，并断言 Codex API 请求数为零。夹具无需开启 daemon。 |
+
+### 阶段零验收记录
+
+- 候选 `0.1.4` 的 `npm test` 通过 410 项。独立基座用例通过 DSH 的分组、导航、聊天事件投影和普通编辑器提交，核对同一会话、原提交 ID、发送次数和零网络请求。
+- 两种包在同一隔离 Profile、地址和浏览器标签页从基线升级。极简 Codex、共存 DSH 与共存 Codex 均恢复会话和草稿。Codex 恢复历史偏好及停用任务，共存页往返切换后仍恢复各自数据。
+- 用 DSH `0.2.3-alpha.2`、Codex CLI `0.170.0` 和共享 App Server `0.172.0` 验收。浏览器对真实冷会话打开及翻到更早历史，原生 `thread/loaded/list` 均显示目标未加载。网页在 CLI 活动轮次回应审批，命令在隔离目录落盘。网页发送并编辑原生待发项，停止后原生轮次为 `interrupted` 且队列项保留。另一活动轮次正常结束后，从同一原生轮次读回网页插话正文。普通网页发送在同一原生会话创建新轮次并收到回复。
+- 一次性定时任务在专用 Codex 会话里投递一条消息并收到模型回复。投递回执中的会话和消息身份与原生历史一致。
+
 ## 阶段一：原生 DSH 与 Codex 同页运行
 
 1. 使用阶段零验收通过的基座，把 DSH 原生控制器与 Codex 适配器装配进同一个页面。

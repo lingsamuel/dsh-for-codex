@@ -6,7 +6,7 @@ import { codexClientReloadEvent } from '../shared/dual-web-entry.js'
 import { canKeepWebPage, webModeFor, webModePath } from '../shared/web-mode.js'
 import { beginModeLoading, saveModeHandoff } from '../shared/web-mode-handoff.js'
 import { installModeBrand, playModeBrand } from './native-dsh/mode-brand.jsx'
-import { sessionLoadingCopy } from './native-dsh/startup.jsx'
+import { sessionLoadingCopy } from './native-dsh/session-source.jsx'
 
 const workspaceSlot = 'sidebar.workspaces'
 const pluginSlot = 'plugins.bundle.config'

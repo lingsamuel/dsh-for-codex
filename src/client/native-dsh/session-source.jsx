@@ -7,6 +7,12 @@ export const sessionLoadingCopy = {
   en: { loading: 'Loading session…' },
 }
 
+/** 注册来源提供的 DSH 控制器，原生侧栏、导航和会话继续按原契约消费。 */
+export function provideSessionSource(ctx, { sessions, workspaces }) {
+  ctx.provide('sessions', sessions)
+  ctx.provide('workspaces', workspaces)
+}
+
 /** 插件启动结束后，沿用 DSH 样式显示首次会话的载入状态。 */
 export function installStartupPage(ctx, startupReady) {
   const boot = document.querySelector('#root > [data-dsh-boot]')

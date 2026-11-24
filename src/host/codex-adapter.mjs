@@ -1,0 +1,96 @@
+import { join } from 'node:path'
+import { createHistoryRoutes } from './history.mjs'
+import { readCodex } from './app-server.mjs'
+import { resolveWorktreeCwd } from './git-worktrees.mjs'
+import { createThreadSubmissionQueue } from './thread-runtime.mjs'
+import { createSidebarTerminalOwners, installCodexSidebarTerminals } from './sidebar-terminals.mjs'
+import { createVisualizeRoute, visualizeMaxBytes } from './visualize-preview.mjs'
+import { createFileReferenceRoute } from './file-references.mjs'
+import { createSessionExportRoute } from './session-export.mjs'
+import { installCodexSchedule } from './schedule-for-codex.mjs'
+import { resolveWorkspaceFileScope } from './workspace-paths.mjs'
+import { codexFileScopePrefix } from '../shared/dual-web-entry.js'
+
+/** 在同一 Host 插件作用域装配 Codex 服务及其共享提交队列。 */
+export async function installCodexHost(ctx, signal, profile, standalone, register, codexAvailable) {
+  // 保留已有 Profile 的偏好和索引，数据目录名独立于插件 ID。
+  const cacheDirectory = process.env.DSH_CODEX_CACHE_DIR ?? (profile && join(profile.dir, 'dsh-codex'))
+  const loadSessionMedia = async () => {
+    const [{ createSessionMediaReferences }, fileSystem] = await Promise.all([
+      import('../../dist/session-media-references.mjs'),
+      ctx.loader.import('@deepseek-ai/dsh-fs'),
+    ])
+    return createSessionMediaReferences(fileSystem)
+  }
+  const readWorkspace = async (threadId, operationSignal = signal) => {
+    const { thread } = await readCodex('thread/read', { threadId }, process.env.DSH_CODEX_SOCKET,
+      AbortSignal.any([operationSignal, signal]))
+    return thread.cwd
+  }
+  const readCodexFileScope = id => resolveWorkspaceFileScope(id, readWorkspace)
+  if (standalone) {
+    // 独立实例通过会话头适配原生文件服务。无法解析的草稿保持无作用域，避免退回默认目录。
+    ctx.provide('sessions', { get: () => undefined })
+    ctx.provide('sessionPersistence', { async stat(id) {
+      const files = await readCodexFileScope(id)
+      if (files) return { header: { cwd: files.workspaceRoot } }
+    } })
+    ctx.provide('sandboxPolicy', { workspaceRoot: process.cwd() })
+  }
+  const submit = createThreadSubmissionQueue()
+  installCodexSchedule(ctx, register, submit, signal)
+  const terminalOwners = createSidebarTerminalOwners()
+  ctx.inject(['typert', 'subprocess', 'sandboxPolicy'], scope => installCodexSidebarTerminals(scope, {
+    owners: terminalOwners,
+    available: codexAvailable,
+    readWorkspace,
+    // 与首发共享草稿的提交顺序，两个动作可以用同一选择创建并复用 Git 检出。
+    resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),
+  }))
+  for (const route of createHistoryRoutes(undefined, signal, cacheDirectory, ctx.attachments, submit,
+    (draftId, threadId) => terminalOwners.associate(draftId, threadId))) {
+    register(route)
+  }
+  const [{ formatCodexMarkdown }, { formatSessionMarkdown }, sessionMedia] = await Promise.all([
+    import('../../dist/session-markdown.mjs'),
+    ctx.loader.import('@deepseek-ai/dsh-session-log-export'),
+    standalone && loadSessionMedia(),
+  ])
+  if (sessionMedia) ctx.plugin(sessionMedia)
+  const exportSession = createSessionExportRoute(process.env.DSH_CODEX_SOCKET, signal,
+    (thread, turns, cancelled) => formatCodexMarkdown(thread, turns, formatSessionMarkdown, cancelled))
+  register(exportSession)
+  const { WorkspaceFileSearch, DEFAULT_FILE_SEARCH_MAX_RESULTS, DEFAULT_FILE_SEARCH_MAX_ENTRIES,
+    DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES } = await import('../../dist/file-reference-search.mjs')
+  const searchConfig = { maxResults: DEFAULT_FILE_SEARCH_MAX_RESULTS, maxEntries: DEFAULT_FILE_SEARCH_MAX_ENTRIES,
+    excludedDirectories: DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES }
+  ctx.inject(['workspaceFiles', 'typert'], scope => {
+    const workspaceFileScope = scope.typert.lookups.get('workspaceFileScope')
+    const readFileScope = standalone
+      ? threadId => workspaceFileScope?.resolve(threadId)
+      : readCodexFileScope
+    if (!standalone && workspaceFileScope) {
+      // 来源标记只用于浏览器的 Codex 文件请求，原生 DSH 会话继续按自己的规则解析。
+      scope.typert.lookups.configure('workspaceFileScope', sessionId => {
+        if (!sessionId.startsWith(codexFileScopePrefix)) return workspaceFileScope.resolve(sessionId)
+        if (codexAvailable()) return readFileScope(sessionId.slice(codexFileScopePrefix.length))
+      })
+    }
+    const references = createFileReferenceRoute(readFileScope, cwd => new WorkspaceFileSearch(cwd, searchConfig), signal)
+    const preview = createVisualizeRoute(async (threadId, path, signal) => {
+      const files = await readFileScope(threadId)
+      if (!files) throw new Error('找不到 Visualize 引用的工作区。')
+      const { data } = await scope.workspaceFiles.readBytes(files, path, {
+        range: { offset: 0, length: visualizeMaxBytes + 1 },
+      }, signal)
+      return data
+    })
+    register(preview, scope)
+    register(references, scope)
+  })
+  // 仅复用 DSH 的目录选择入口。工作区列表和持久化仍由 Codex 提供。
+  if (standalone) {
+    const { DirectoryPickerController } = await ctx.loader.import('@deepseek-ai/dsh-api-workspace-controller')
+    ctx.plugin(DirectoryPickerController)
+  }
+}
