@@ -67,6 +67,33 @@ test('向 DSH 发布等待状态，后续更新和移除会清理原提醒', () 
   assert.equal(changed, undefined)
 })
 
+test('混排用展示 ID 发布 Codex 未读和等待，保留同名 DSH 会话的状态', () => {
+  const dsh = { completionUnread: true, running: false }
+  const codex = { completionUnread: true, running: true }
+  const base = new Map([['same', dsh], ['codex:same', codex]])
+  const status = { getSnapshot: () => base, subscribe: () => () => {} }
+  const catalog = { getSnapshot: () => ({
+    unreadIds: ['elsewhere'],
+    threads: [{ id: 'same', status: { type: 'active', activeFlags: ['waitingOnApproval'] } }],
+  }), subscribe: () => () => {} }
+  const releaseUnread = installUnreadStatus(status, catalog, true)
+  const notices = []
+  const releasePending = publishPendingStatus(catalog, notice => {
+    notices.push(notice)
+    return () => notices.splice(notices.indexOf(notice), 1)
+  }, true)
+
+  assert.strictEqual(status.getSnapshot().get('same'), dsh)
+  assert.deepEqual(status.getSnapshot().get('codex:same'), { ...codex, completionUnread: false })
+  assert.deepEqual(status.getSnapshot().get('codex:elsewhere'), { completionUnread: true })
+  assert.equal(status.getSnapshot().has('elsewhere'), false)
+  assert.deepEqual(notices.map(({ sessionId, kind }) => [sessionId, kind]), [['codex:same', 'approval']])
+  releasePending()
+  releaseUnread()
+  assert.deepEqual(notices, [])
+  assert.strictEqual(status.getSnapshot(), base)
+})
+
 test('标题栏保留初次连接、历史与异常结果，重连时由输入区提示', () => {
   for (const mode of ['connecting', 'history']) {
     assert.deepEqual(describeLiveStatus({

@@ -1,7 +1,9 @@
-import { CodexFileUploadRuntime } from './native-dsh/file-upload.js'
+import { CodexFileUploadRuntime, installAggregateCodexFileUpload } from './native-dsh/file-upload.js'
 import { installCodexFileScope } from './native-dsh/dual-workspace-files.js'
+import { codexDisplaySessionId, codexNativeSessionId } from './native-dsh/codex-session-id.js'
 import { createHistoryCatalog } from './catalog.js'
 import { createCodexControllers } from './native-dsh/controllers.js'
+import { loadCodexThread } from './native-dsh/catalog.js'
 import { installLiveStatus } from './native-dsh/live-status.jsx'
 import { installMessageSearch } from './native-dsh/message-search.jsx'
 import { installArchiveView } from './native-dsh/archive-view.jsx'
@@ -42,62 +44,69 @@ import { installTrajectory } from './native-dsh/trajectory.jsx'
 import { installCodexSchedule } from './native-dsh/schedule.js'
 
 /** 为 DSH 提供 Codex 会话来源及按启动顺序挂载的专属控件。 */
-export function createCodexAdapter(ctx, signal, standalone) {
-  if (!standalone) installCodexFileScope(ctx)
+export function createCodexAdapter(ctx, signal, standalone, aggregate = false) {
+  const ownsSession = aggregate ? id => codexNativeSessionId(id) !== undefined : () => true
+  const nativeThreadId = aggregate ? codexNativeSessionId : undefined
+  const displaySessionId = aggregate ? codexDisplaySessionId : undefined
+  if (!standalone) installCodexFileScope(ctx, true, aggregate)
   const catalog = createHistoryCatalog(signal)
   ctx.slots.provideRoot({ hooks: { codexHistory: catalog.store } })
   // 复用原生上传组件，文件走 Codex 的独立路由。
-  ctx.plugin(CodexFileUploadRuntime)
+  if (aggregate) installAggregateCodexFileUpload(ctx)
+  else ctx.plugin(CodexFileUploadRuntime)
   if (standalone) {
     installSidebarBrand(ctx)
     installCodexFileScope(ctx, false)
   }
-  installComposer(ctx, catalog.store)
-  installAccountQuota(ctx, catalog.accountRateLimits)
-  const moveSidebarTerminals = installSidebarTerminals(ctx)
-  const controllers = createCodexControllers(ctx, catalog, installForkFeedback(ctx), moveSidebarTerminals)
+  installComposer(ctx, catalog.store, ownsSession)
+  installAccountQuota(ctx, catalog.accountRateLimits, ownsSession)
+  const moveSidebarTerminals = installSidebarTerminals(ctx, aggregate)
+  const controllers = createCodexControllers(ctx, catalog, installForkFeedback(ctx), moveSidebarTerminals, aggregate)
   const { sessions, workspaces, startupReady, deleteSession } = controllers
   return {
     sessions,
     workspaces,
     startupReady,
+    async loadSession(threadId, signal) {
+      if (!sessions.list.getSnapshot().byId[threadId]) await loadCodexThread(catalog, threadId, signal)
+    },
     start() {
       controllers.start()
-      installCodexSchedule(ctx, signal)
+      if (!aggregate) installCodexSchedule(ctx, signal)
     },
     installControls() {
-      installTrajectory(ctx)
-      installProjectWorkspaces(ctx, catalog)
-      installFileReferences(ctx, catalog.store)
-      installWorkspaceLinks(ctx)
+      installTrajectory(ctx, aggregate)
+      installProjectWorkspaces(ctx, catalog, aggregate)
+      installFileReferences(ctx, catalog.store, aggregate)
+      installWorkspaceLinks(ctx, ownsSession)
       installHistoryDetails(ctx)
       installThreadTitleHistory(ctx)
-      installThreadReferences(ctx, catalog, signal)
-      installCodexSkills(ctx)
+      installThreadReferences(ctx, catalog, signal, displaySessionId)
+      installCodexSkills(ctx, aggregate)
       installCodexCapabilities(ctx)
-      installWorktrees(ctx, catalog)
-      installPermissions(ctx, catalog.store, signal)
-      installCodexQuestions(ctx)
-      installCodexApprovals(ctx)
+      installWorktrees(ctx, catalog, nativeThreadId)
+      installPermissions(ctx, catalog.store, signal, aggregate)
+      installCodexQuestions(ctx, nativeThreadId)
+      installCodexApprovals(ctx, ownsSession)
       installCodexMcpInteractions(ctx)
-      installLiveStatus(ctx, catalog.store)
-      installMessageSearch(ctx)
-      installArchiveView(ctx, deleteSession)
+      installLiveStatus(ctx, catalog.store, aggregate)
+      installMessageSearch(ctx, nativeThreadId)
+      installArchiveView(ctx, deleteSession, nativeThreadId)
       installTurnChanges(ctx)
-      installVisualizePreview(ctx)
-      installSubagentActivity(ctx, catalog)
+      installVisualizePreview(ctx, nativeThreadId)
+      installSubagentActivity(ctx, catalog, displaySessionId)
       installTurnFork(ctx)
-      installTurnRevert(ctx)
-      installMessageEdit(ctx)
+      installTurnRevert(ctx, nativeThreadId)
+      installMessageEdit(ctx, nativeThreadId)
       installFileDownloads(ctx)
-      const { modelCatalog, loadModelCatalog } = installModelPicker(ctx, signal)
+      const { modelCatalog, loadModelCatalog } = installModelPicker(ctx, signal, aggregate)
       installCodexSettings(ctx, loadModelCatalog)
       installHistoryPreferences(ctx, signal)
       installThreadTitleSettings(ctx, signal, modelCatalog, loadModelCatalog)
-      installCommands(ctx)
-      installPlanDocuments(ctx)
-      installBackgroundTerminals(ctx, catalog.backgroundTerminals)
-      installReadReceipts(ctx, catalog)
+      installCommands(ctx, nativeThreadId, aggregate)
+      installPlanDocuments(ctx, ownsSession)
+      installBackgroundTerminals(ctx, catalog.backgroundTerminals, nativeThreadId)
+      installReadReceipts(ctx, catalog, nativeThreadId)
     },
   }
 }

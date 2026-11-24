@@ -10,6 +10,8 @@ import { GoalChip, GoalReplacement, installGoalBar } from './goal-command.jsx'
 import { commandUnavailable } from './command-action.jsx'
 import { installComposerModeLabel } from './composer-mode-label.jsx'
 import { installSessionExport } from './session-export.jsx'
+import { adaptSlot } from './slot-adapter.js'
+import { replaceMethod } from './replace-method.js'
 
 const overlay = 'conversation.input.overlay'
 const modeSlot = 'conversation.input.plan'
@@ -94,39 +96,31 @@ function ComposerModes(props) {
   return props.controls && <><GoalChip {...props} /><PlanChip {...props} /></>
 }
 
-function CommandDialog({ commandRequest, session, ...props }) {
+function CommandDialog({ commandRequest, session, threadId, ...props }) {
   const request = useSyncExternalStore(commandRequest.subscribe, commandRequest.getSnapshot)
   useEffect(() => () => commandRequest.set(null), [commandRequest])
   if (!request) return null
   const onClose = () => {
     if (commandRequest.getSnapshot() === request) commandRequest.set(null)
   }
-  return <CommandDetails {...props} {...request} session={session} sessionId={session.sessionId}
+  return <CommandDetails {...props} {...request} session={session} sessionId={session.sessionId} threadId={threadId}
     key={`${session.sessionId}:${request.command}`} onClose={onClose} />
 }
 
 /** 给 DSH 原生命令菜单贡献 Codex 命令，按触发命令时的会话 ID 执行。 */
-export function installCommands(ctx) {
+export function installCommands(ctx, nativeThreadId = id => id, aggregate = false) {
   ctx.effect(() => ctx.locale.register(locale, copy))
   const t = ctx.locale.bind(locale)
-  installGoalBar(ctx, t)
+  installGoalBar(ctx, t, nativeThreadId)
   installComposerModeLabel(ctx)
-  installSessionExport(ctx, t)
+  installSessionExport(ctx, t, nativeThreadId)
 
   ctx.inject(['commandUi', 'sessions', 'conversation', 'contextMenus', 'remoteAccess'], scope => {
     const { commandUi, sessions } = scope
-    scope.effect(() => {
-      // RC2 的客户端命令也会读取 DSH Agent 的命令目录。该 Profile 中的会话都由 Codex 持有。
-      const directory = commandUi.directory
-      const fetchCommands = directory.fetchCommands
-      const codexCatalog = async () => []
-      directory.fetchCommands = codexCatalog
-      return () => {
-        if (directory.fetchCommands === codexCatalog) directory.fetchCommands = fetchCommands
-      }
-    })
     const controls = new WeakMap()
     function controlsFor(sessionId) {
+      const threadId = nativeThreadId(sessionId)
+      if (threadId === undefined) return undefined
       const binding = sessions.binding(sessionId)
       if (!binding) return
       if (!controls.has(binding)) {
@@ -134,12 +128,14 @@ export function installCommands(ctx) {
         const focus = () => {
           if (sessions.retainInfo(sessionId).getSnapshot().retainedBy.mainView) scope.conversation.input.for(binding.ctx).focus()
         }
-        controls.set(binding, { session, focus, commandRequest: createSnapshotStore(null), planAction: createPlanAction(binding.ctx, session) })
+        controls.set(binding, { session, threadId, focus, commandRequest: createSnapshotStore(null), planAction: createPlanAction(binding.ctx, session) })
       }
       return controls.get(binding)
     }
-    const available = ({ sessionId }) => Boolean(sessions.binding(sessionId))
-    const modeAvailable = ({ sessionId }) => {
+    const available = ({ sessionId }) => nativeThreadId(sessionId) !== undefined && Boolean(sessions.binding(sessionId))
+    const modeAvailable = context => {
+      if (!available(context)) return false
+      const { sessionId } = context
       const state = sessions.binding(sessionId)?.session.getSnapshot()
       return Boolean(state && !commandUnavailable(state))
     }
@@ -193,6 +189,25 @@ export function installCommands(ctx) {
         },
       },
     ]
+    scope.effect(() => {
+      const directory = commandUi.directory
+      const fetchCommands = directory.fetchCommands
+      return replaceMethod(directory, 'fetchCommands', function (sessionId) {
+        // Codex 命令由本插件提供，原生会话继续读取各自的 DSH Agent 目录。
+        return nativeThreadId(sessionId) === undefined ? fetchCommands.call(this, sessionId) : Promise.resolve([])
+      })
+    })
+    if (aggregate) scope.effect(() => {
+      const claim = commandUi.claimOf
+      const contributed = new Set(commands.map(({ name }) => name))
+      return replaceMethod(commandUi, 'claimOf', function (session, token) {
+        const name = token.startsWith('/') ? token.slice(1) : undefined
+        if (nativeThreadId(session.sessionId) !== undefined || !contributed.has(name)) return claim.call(this, session, token)
+        // DSH 的空格领取和草稿恢复只检查贡献是否存在。原生会话仍应使用 Host 的参数领取逻辑。
+        const descriptor = this.directory.resolve(session.sessionId, name)
+        return descriptor?.input === undefined ? undefined : this.leadingClaim(descriptor, session, name)
+      })
+    })
     for (const { name, icon, available: canRun = available, run = ({ sessionId }) => controlsFor(sessionId)?.commandRequest.set({ command: name }) } of commands) {
       scope.effect(() => commandUi.register({
         name, icon, label: () => t(name), description: () => t(`${name}.description`), available: canRun,
@@ -203,8 +218,17 @@ export function installCommands(ctx) {
       name: overlay, id: 'codex-command-details', order: 30, locale,
       inject: sessionId => ({ controls: controlsFor(sessionId) }),
     }, CommandOverlay))
+    if (aggregate) adaptSlot(scope, modeSlot, entry => entry.locale === 'plan', (inject, Native) => ({
+      inject(sessionId, ...args) {
+        if (nativeThreadId(sessionId) === undefined) return inject(sessionId, ...args) ?? {}
+        return { codexPlan: true, controls: controlsFor(sessionId) }
+      },
+      component({ codexPlan, ...props }) {
+        return codexPlan ? <ComposerModes {...props} t={t} /> : <Native {...props} />
+      },
+    }))
     scope.slots.inject(modeSlot, () => scope.slots.register({
-      name: modeSlot, locale,
+      name: modeSlot, locale, ...(aggregate && { priority: -1 }),
       inject: sessionId => ({ controls: controlsFor(sessionId) }),
     }, ComposerModes))
   })

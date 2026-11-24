@@ -1,5 +1,6 @@
 import { readPage } from '../api.js'
 import { sessionReadScope } from './catalog.js'
+import { codexNativeSessionId } from './codex-session-id.js'
 
 function skillHit(draft, caret, draftRev) {
   const match = /(?<![\p{L}\p{M}\p{N}_$\\])\$([\p{L}\p{M}\p{N}_:-]*)$/u.exec(draft.slice(0, caret))
@@ -13,14 +14,16 @@ function skillHit(draft, caret, draftRev) {
 }
 
 /** 将 Codex 的 $ 输入交给 DSH 原生候选菜单和编辑器选取流程。 */
-export function installCodexSkills(ctx) {
+export function installCodexSkills(ctx, aggregate = false) {
   return ctx.inject(['inputTriggers', 'sessions'], scope => scope.effect(() => {
     const triggers = scope.inputTriggers
     const source = {
       trigger: '$',
-      name: 'skill',
+      name: aggregate ? 'codex-skill' : 'skill',
       async candidates({ sessionId }, { query, signal }) {
-        const target = sessionReadScope(scope.sessions, sessionId)
+        const threadId = aggregate ? codexNativeSessionId(sessionId) : sessionId
+        if (aggregate && threadId === undefined) return []
+        const target = sessionReadScope(scope.sessions, sessionId, undefined, threadId)
         if (!target) return []
         const { skills } = await readPage('skills', target, signal)
         const search = query.toLowerCase()
@@ -36,6 +39,7 @@ export function installCodexSkills(ctx) {
     const controllers = new Map()
     function withSkillTrigger(actx) {
       const controller = sessionOf.call(this, actx)
+      if (aggregate && codexNativeSessionId(scope.sessions.scopeOf(actx)) === undefined) return controller
       if (controllers.has(controller)) return controller
       const track = controller.track
       let previousHit

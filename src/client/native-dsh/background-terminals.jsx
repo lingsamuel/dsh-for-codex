@@ -89,7 +89,7 @@ function BackgroundTerminalSection({ sessionId, useBackgroundTerminals, t }) {
 }
 
 /** 共用目录流中的原生进程快照。侧栏的行只读取自己的线程。 */
-export function installBackgroundTerminals(ctx, backgroundTerminals) {
+export function installBackgroundTerminals(ctx, backgroundTerminals, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
   const slots = [
@@ -101,6 +101,9 @@ export function installBackgroundTerminals(ctx, backgroundTerminals) {
   for (const [name, Component, options] of slots) {
     ctx.slots.inject(name, () => ctx.slots.register({ name, id: 'codex-background-terminals', locale,
       ...options, inject: () => ({ hooks: { backgroundTerminals } }),
-    }, Component))
+    }, props => {
+      const threadId = nativeThreadId(props.sessionId)
+      return threadId === undefined ? null : <Component {...props} sessionId={threadId} />
+    }))
   }
 }

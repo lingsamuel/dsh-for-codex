@@ -3,6 +3,7 @@ import { ICON_SYMBOLS, IconWorkspaceTreeOutlineRegular } from '@deepseek-ai/dsh-
 import { workspaceProjectId } from '../workspaces.js'
 import { renderArchiveSearch } from './archive-search.js'
 import { renderArchiveOrder } from './archive-order.js'
+import { codexNativeSessionId } from './codex-session-id.js'
 
 const sidebar = 'sidebar.workspaces'
 const locale = 'codex.workspace'
@@ -23,12 +24,12 @@ const labels = {
 const projectActions = new Set(['workspace/rename', 'workspace/delete', 'workspace/insertBefore'])
 const projectIcon = 'codex.workspace.project'
 
-function installProjectIcons(ctx) {
+function installProjectIcons(ctx, aggregate) {
   ctx.effect(() => {
     // 原生行把文件夹写在首个图标位。使用 DSH 的独立 SVG 图稿，让蒙版继承原生颜色和悬停行为。
     const icon = ICON_SYMBOLS['dsw-icon-workspace-tree-outline-regular']
     const style = document.createElement('style')
-    const slot = '[data-row-key^="workspace:project:"] > span:first-child'
+    const slot = `[data-row-key^="workspace:${aggregate ? 'codex:' : ''}project:"] > span:first-child`
     style.textContent = `${slot} > svg { display: none; }
       ${slot}::before { content: ''; width: 16px; height: 16px; background: currentColor;
         mask: url("data:image/svg+xml,${encodeURIComponent(icon)}") center / contain no-repeat; }`
@@ -37,7 +38,7 @@ function installProjectIcons(ctx) {
   })
 }
 
-function installDirectoryPromotion(ctx, catalog, t) {
+function installDirectoryPromotion(ctx, catalog, t, nativeWorkspaceId) {
   ctx.inject(['contextMenus', 'remoteAccess'], scope => {
     const { contextMenus } = scope
     const pending = new Set()
@@ -60,7 +61,8 @@ function installDirectoryPromotion(ctx, catalog, t) {
     scope.effect(() => contextMenus.register({
       id: 'codex.promote-directory', target: 'workspace', order: 100,
       resolve({ workspaceId, path }) {
-        if (!workspaceId.startsWith('directory:') || !scope.remoteAccess.source('workspace', workspaceId, 'session/create').getSnapshot()) return []
+        if (!nativeWorkspaceId(workspaceId)?.startsWith('directory:')
+          || !scope.remoteAccess.source('workspace', workspaceId, 'session/create').getSnapshot()) return []
         return [{ id: 'promote', label: t('promote'), icon: { key: projectIcon }, disabled: pending.has(path), run: () => promote(path) }]
       },
     }))
@@ -68,24 +70,26 @@ function installDirectoryPromotion(ctx, catalog, t) {
 }
 
 /** 只有 Codex 已登记的项目可以持久化改名、移除与顺序。 */
-export function installProjectWorkspaces(ctx, catalog) {
+export function installProjectWorkspaces(ctx, catalog, aggregate = false) {
+  const nativeWorkspaceId = aggregate ? codexNativeSessionId : id => id
   ctx.effect(() => ctx.locale.register(locale, labels))
   const translate = ctx.locale.bind(locale)
-  installDirectoryPromotion(ctx, catalog, translate)
-  installProjectIcons(ctx)
+  installDirectoryPromotion(ctx, catalog, translate, nativeWorkspaceId)
+  installProjectIcons(ctx, aggregate)
   ctx.inject(['remoteAccess'], scope => scope.effect(() => {
     const access = scope.remoteAccess
     const source = access.source
     const unavailable = createSnapshotStore(false)
     function projectAccess(kind, id, action) {
-      if (kind === 'workspace' && projectActions.has(action) && !workspaceProjectId(id)) return unavailable
+      const workspaceId = kind === 'workspace' && nativeWorkspaceId(id)
+      if (workspaceId && projectActions.has(action) && !workspaceProjectId(workspaceId)) return unavailable
       return source.call(this, kind, id, action)
     }
     access.source = projectAccess
     return () => { if (access.source === projectAccess) access.source = source }
   }))
 
-  ctx.effect(() => {
+  if (!aggregate) ctx.effect(() => {
     let current
     let restore
     function sync() {

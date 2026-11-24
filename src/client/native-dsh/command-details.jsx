@@ -15,11 +15,11 @@ function Terminals({ terminals, t }) {
   </li>)}</ul>
 }
 
-function Status({ info, sessionId, useSessions, useProjection, t }) {
+function Status({ info, sessionId, threadId, useSessions, useProjection, t }) {
   const cwd = useSessions(sessions => sessions.byId[sessionId]?.cwd)
   const usage = useProjection('contextPressure')
   return <dl>
-    <dt>{t('session')}</dt><dd><code>{sessionId}</code></dd>
+    <dt>{t('session')}</dt><dd><code>{threadId}</code></dd>
     {cwd && <><dt>{t('cwd')}</dt><dd><PathLabel path={cwd} /></dd></>}
     {info?.model && <><dt>{t('model')}</dt><dd>{info.model}</dd></>}
     {info?.reasoningEffort && <><dt>{t('effort')}</dt><dd>{info.reasoningEffort}</dd></>}
@@ -30,10 +30,10 @@ function Status({ info, sessionId, useSessions, useProjection, t }) {
   </dl>
 }
 
-function ReadOnlyCommand({ command, onClose, sessionId, useSessions, useProjection, t }) {
-  const { info, error } = useCommandInfo(sessionId, command)
+function ReadOnlyCommand({ command, onClose, sessionId, threadId, useSessions, useProjection, t }) {
+  const { info, error } = useCommandInfo(threadId, command)
   return <CommandModal {...{ command, onClose, t, error }} unavailable={!info && !error ? 'loading' : undefined}>
-    {command === 'status' && <Status {...{ info, sessionId, useSessions, useProjection, t }} />}
+    {command === 'status' && <Status {...{ info, sessionId, threadId, useSessions, useProjection, t }} />}
     {command === 'ps' && info && <Terminals terminals={info.terminals} t={t} />}
   </CommandModal>
 }
@@ -42,20 +42,20 @@ function turnUnavailable(state) {
   return commandUnavailable(state) ?? (state.live.status?.type === 'active' || state.running ? 'busy' : undefined)
 }
 
-function CompactCommand({ command, onClose, session, useSession, t }) {
+function CompactCommand({ command, onClose, session, threadId, useSession, t }) {
   const unavailable = useSession(state => turnUnavailable(state) ?? (state.blank ? 'blank' : undefined))
   const archived = useSession(state => state.archived)
-  const { error, pending, submit } = useCommandAction(session, archived)
+  const { error, pending, submit } = useCommandAction(session, archived, threadId)
   const disabled = Boolean(unavailable || pending)
   return <CommandModal {...{ command, onClose, t, error, pending, unavailable }} description={t('compact.detail')}
     footer={<CommandButton action="compact.run" variant="primary" {...{ archived, t, disabled }} data-modal-autofocus={disabled ? undefined : ''}
       onClick={() => submit({ action: 'compact' }, onClose)} />} />
 }
 
-function ReviewCommand({ command, onClose, session, useSession, t }) {
+function ReviewCommand({ command, onClose, session, threadId, useSession, t }) {
   const unavailable = useSession(turnUnavailable)
   const archived = useSession(state => state.archived)
-  const { error, pending, submit } = useCommandAction(session, archived)
+  const { error, pending, submit } = useCommandAction(session, archived, threadId)
   const [target, setTarget] = useState('uncommittedChanges')
   const [values, setValues] = useState({})
   const form = useId()

@@ -10,8 +10,8 @@ export function remoteFailure(message) {
   return { code: 'codex/history', message }
 }
 
-/** 先把原生线程补入同一个目录，再交给 DSH 打开。 */
-export async function openCodexThread(catalog, navigation, threadId, signal) {
+/** 从原生只读接口补齐单个会话，保留目录加载和会话绑定各自的生命周期。 */
+export async function loadCodexThread(catalog, threadId, signal) {
   const { threads, childThreads } = catalog.store.getSnapshot()
   if (!childThreads[threadId] && !threads.some(thread => thread.id === threadId)) {
     const { thread } = await readPage('thread-summary', { threadId }, signal)
@@ -19,13 +19,18 @@ export async function openCodexThread(catalog, navigation, threadId, signal) {
     catalog.acceptThread(thread)
   }
   signal?.throwIfAborted()
-  navigation?.openSession(threadId)
+}
+
+/** 先把原生线程补入同一个目录，再交给 DSH 打开。 */
+export async function openCodexThread(catalog, navigation, threadId, signal, displaySessionId = id => id) {
+  await loadCodexThread(catalog, threadId, signal)
+  navigation?.openSession(displaySessionId(threadId))
 }
 
 /** 网页草稿编辑器按当前工作目录查询，原生会话仍由 Host 解析线程 ID。 */
-export function sessionReadScope(sessions, id, selected) {
+export function sessionReadScope(sessions, id, selected, threadId = id) {
   const state = sessions?.binding(id)?.session.getSnapshot?.()
-  if (state?.localDraft !== true && selected?.localDraft !== true) return { threadId: id }
+  if (state?.localDraft !== true && selected?.localDraft !== true) return { threadId }
   const cwd = sessions?.list?.getSnapshot().byId[id]?.cwd || selected?.cwd
   return cwd ? { cwd } : undefined
 }

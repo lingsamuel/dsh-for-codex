@@ -1,6 +1,6 @@
 import pkg from '../../package.json' with { type: 'json' }
 import { codexClientReloadEvent, conflictingClientPackages, installCodexStorageScope, installCodexGraphSync,
-  selectCodexBoot } from '../shared/dual-web-entry.js'
+  isolateNativeControllerEntries, nativeControllerPackages, selectCodexBoot } from '../shared/dual-web-entry.js'
 import { webModeFor } from '../shared/web-mode.js'
 import { createModeLoading, getModeBrandPieces, modeHandoffKey, modeHandoffStyles, showModeHandoff } from '../shared/web-mode-handoff.js'
 import { webModeStatus } from './web-mode.mjs'
@@ -9,7 +9,7 @@ function scriptValue(value) {
   return JSON.stringify(value).replaceAll('<', '\\u003c')
 }
 
-/** 整个页面采用同一会话来源，默认入口解析后固定在本页地址。 */
+/** 在本页地址固定入口，装配对应的原生与 Codex 会话来源。 */
 export function installDualWebEntry(ctx, state) {
   ctx.inject(['webServer', 'clientModules'], scope => scope.on('webserver/index-inject', (table, peer) => {
     const codexBoot = scriptValue(selectCodexBoot(scope.clientModules.graphFor(peer.principal)))
@@ -44,16 +44,22 @@ export function installDualWebEntry(ctx, state) {
           url.searchParams.set('mode', status.mode);
           if (url.href !== location.href) history.replaceState(history.state, '', url);
         }
-        if (status.mode !== 'codex') return;
-        const boot = globalThis.__DSH_BOOT__ = ${codexBoot};
+        if (status.mode === 'dsh') return;
+        const aggregate = status.mode === 'aggregate';
+        if (!aggregate) globalThis.__DSH_BOOT__ = ${codexBoot};
+        const boot = globalThis.__DSH_BOOT__;
+        const controllers = ${scriptValue(nativeControllerPackages)};
         const excluded = new Set(${scriptValue([...conflictingClientPackages])});
         ;(${installCodexGraphSync.toString()})(globalThis.__ModuleLoader__, boot, ${scriptValue(pkg.name)},
-          graph => (${selectCodexBoot.toString()})(graph, excluded), () => {
+          aggregate ? graph => graph : graph => (${selectCodexBoot.toString()})(graph, excluded), () => {
             status.reloadRequired = true;
             window.dispatchEvent(new Event(${scriptValue(codexClientReloadEvent)}));
-          });
+          }, aggregate ? Object.values(controllers) : [], aggregate ? entries => {
+            globalThis.__DSH_NATIVE_CONTROLLER_SCOPES__ = (${isolateNativeControllerEntries.toString()})(entries, controllers);
+          } : undefined);
         try {
-          ;(${installCodexStorageScope.toString()})(window.localStorage, Storage.prototype);
+          globalThis.__DSH_RESUME_TERMINAL_CLOSES__ =
+            (${installCodexStorageScope.toString()})(window.localStorage, Storage.prototype, status.mode);
         } catch {}
       })();
     ` })

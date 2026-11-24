@@ -1,9 +1,13 @@
 import { createElement } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { ModelCatalogDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/catalog.ts'
+import { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/directory.ts'
 import { readPage, writeThreadAction } from '../api.js'
 import { remoteFailure } from './catalog.js'
 import { installModelDefaultSettings } from './model-default-settings.jsx'
 import { replaceMethod } from './replace-method.js'
+import { adaptSlot } from './slot-adapter.js'
+import { codexNativeSessionId } from './codex-session-id.js'
 
 const modelSlot = 'conversation.input.model'
 
@@ -51,7 +55,8 @@ function filterDirectory(directory, session) {
 }
 
 /** 复用 DSH 模型菜单，目录和会话设置均来自 Codex。 */
-export function installModelPicker(ctx, signal) {
+export function installModelPicker(ctx, signal, aggregate = false) {
+  const threadIdOf = aggregate ? codexNativeSessionId : id => id
   const modelCatalog = createSnapshotStore({ value: null, error: '' })
   let pendingCatalog
   // 设置切页不应取消输入栏或其他设置行正在等待的全局目录。
@@ -66,89 +71,112 @@ export function installModelPicker(ctx, signal) {
     return pendingCatalog
   }
   installModelDefaultSettings(ctx, signal, modelCatalog, loadModelCatalog)
-  ctx.inject(['remote', 'remote.session', 'sessions'], scope => {
-    scope.effect(() => {
-      const remote = scope.remote.session
-      const restoreCatalog = replaceMethod(remote, 'modelCatalog', loadModelCatalog)
-      const selectModel = replaceMethod(remote, 'selectModel', async ({ sessionId, provider, model, reasoningEffort }) => {
-        const session = scope.sessions.binding(sessionId)?.session
-        const state = session?.getSnapshot()
-        if (!state || !canChangeModel(state)) {
-          return { ok: false, error: remoteFailure('此会话当前无法选择模型。') }
-        }
-        if (state.localDraft || state.archived || state.live.status.type === 'notLoaded') {
-          const selected = { provider, model, reasoningEffort }
-          session.modelDraft.set(selected)
-          return { ok: true, value: { selected } }
-        }
-        const draft = session.modelDraft.getSnapshot()
-        try {
-          const projection = session.projections.faceOf('modelSelection')
-          const before = projection.getSnapshot()
-          const { selection } = await writeThreadAction({ action: 'model', threadId: sessionId, provider, model, reasoningEffort }, signal)
-          session.modelDraft.clear(draft)
-          if (selection && scope.sessions.binding(sessionId)?.session === session && projection.getSnapshot() === before) {
-            session.publishModel(selection)
-          }
-          return { ok: true, value: { selected: selection } }
-        } catch (error) {
-          return { ok: false, error: remoteFailure(error.message) }
-        }
-      })
-      return () => { selectModel(); restoreCatalog() }
+  async function selectModel(sessions, { sessionId, provider, model, reasoningEffort }) {
+    const session = sessions.binding(sessionId)?.session
+    const state = session?.getSnapshot()
+    if (!state || !canChangeModel(state)) {
+      return { ok: false, error: remoteFailure('此会话当前无法选择模型。') }
+    }
+    if (state.localDraft || state.archived || state.live.status.type === 'notLoaded') {
+      const selected = { provider, model, reasoningEffort }
+      session.modelDraft.set(selected)
+      return { ok: true, value: { selected } }
+    }
+    const draft = session.modelDraft.getSnapshot()
+    try {
+      const projection = session.projections.faceOf('modelSelection')
+      const before = projection.getSnapshot()
+      const { selection } = await writeThreadAction({ action: 'model', threadId: threadIdOf(sessionId), provider, model, reasoningEffort }, signal)
+      session.modelDraft.clear(draft)
+      if (selection && sessions.binding(sessionId)?.session === session && projection.getSnapshot() === before) {
+        session.publishModel(selection)
+      }
+      return { ok: true, value: { selected: selection } }
+    } catch (error) {
+      return { ok: false, error: remoteFailure(error.message) }
+    }
+  }
+
+  // Codex 与 DSH 各自复用原生目录控制器，避免 Codex 菜单污染 DSH 的宿主目录。
+  const codexCatalog = aggregate
+    ? new ModelCatalogDirectory({ remote: { session: { modelCatalog: loadModelCatalog } } })
+    : undefined
+  const codexDirectories = new Map()
+  if (aggregate) {
+    ctx.on('connection/reset', () => {
+      codexCatalog.resetGeneration()
+      for (const directory of codexDirectories.values()) directory.resetConnected()
     })
-  })
+  } else {
+    ctx.inject(['remote', 'remote.session', 'sessions'], scope => {
+      scope.effect(() => {
+        const remote = scope.remote.session
+        const restoreCatalog = replaceMethod(remote, 'modelCatalog', loadModelCatalog)
+        const restoreSelect = replaceMethod(remote, 'selectModel', input => selectModel(scope.sessions, input))
+        return () => { restoreSelect(); restoreCatalog() }
+      })
+    })
+  }
+
+  function codexDirectory(binding, sessions, sessionId, available) {
+    const existing = codexDirectories.get(binding)
+    if (existing) return existing
+    const { session } = binding
+    const directory = new ModelDirectory({ selectModel: input => selectModel(sessions, input) },
+      sessionId, () => available, codexCatalog, session.projections.faceOf('modelSelection'), () => session.getSnapshot().blank)
+    codexDirectories.set(binding, directory)
+    binding.ctx.effect(() => () => {
+      directory.dispose()
+      codexDirectories.delete(binding)
+    })
+    if (available) void directory.load().catch(() => { /* 由原生选择菜单展示错误。 */ })
+    return directory
+  }
 
   ctx.inject(['commandUi'], scope => {
     scope.effect(() => {
       const commands = scope.commandUi
       const register = commands.register.bind(commands)
-      // 原生模型插件同时注册 /model。这里保留输入栏已有入口。
-      return replaceMethod(commands, 'register', command => command.name === 'model' ? () => {} : register(command))
+      // 原生 /model 的菜单使用 DSH 目录，Codex 继续使用输入栏中的模型入口。
+      return replaceMethod(commands, 'register', command => {
+        if (command.name !== 'model') return register(command)
+        if (!aggregate) return () => {}
+        return register({ ...command,
+          available: session => threadIdOf(session.sessionId) === undefined && command.available(session),
+        })
+      })
     })
   })
 
-  ctx.inject(['sessions'], scope => {
-    scope.effect(() => {
-      let entry
-      let restore
-      function sync() {
-        const next = scope.slots.entries(modelSlot)[0]
-        if (next === entry) return
-        restore?.()
-        entry = next
-        restore = undefined
-        const inject = entry?.inject
-        const NativePicker = entry?.component
-        if (!inject || !NativePicker) return
-        const picker = (sessionId, ...args) => {
-          const original = inject(sessionId, ...args)
-          const session = scope.sessions.binding(sessionId)?.session
-          if (!session) return original
-          const directory = filterDirectory(original.directory, session)
-          return { ...original, directory, select: selection => {
-            const group = directory.getSnapshot().groups.find(group => group.id === selection.provider)
-            const defaultEffort = group?.models.find(model => model.id === selection.model)?.reasoning?.defaultEffort
-            // RC2 的鼠标模型行只传模型 ID，沿用原生目录的默认等级以匹配键盘选择。
-            const reasoningEffort = selection.reasoningEffort ?? defaultEffort
-            return original.select({ ...selection, ...(reasoningEffort != null && { reasoningEffort }) })
-          } }
-        }
-        function Picker(props) {
-          const editable = props.useSession(canChangeModel)
-          return createElement(NativePicker, { ...props, locked: props.locked || !editable })
-        }
-        entry.inject = picker
-        entry.component = Picker
-        restore = () => {
-          if (next.inject === picker) next.inject = inject
-          if (next.component === Picker) next.component = NativePicker
-        }
+  ctx.inject(['sessions'], scope => adaptSlot(scope, modelSlot, () => true, (inject, NativePicker) => {
+    const picker = (sessionId, ...args) => {
+      const original = inject(sessionId, ...args)
+      if (threadIdOf(sessionId) === undefined) return original
+      const binding = scope.sessions.binding(sessionId)
+      if (!binding) return original
+      const codex = aggregate && codexDirectory(binding, scope.sessions, sessionId, original.available)
+      const directory = filterDirectory(codex ? codex.store : original.directory, binding.session)
+      const select = selection => codex ? codex.select(selection) : original.select(selection)
+      return { ...original, directory,
+        ...(aggregate && { codexModelPicker: true }),
+        ...(codex && { load: () => codex.load().catch(() => { /* 由原生选择菜单展示错误。 */ }) }),
+        select: selection => {
+          const group = directory.getSnapshot().groups.find(group => group.id === selection.provider)
+          const defaultEffort = group?.models.find(model => model.id === selection.model)?.reasoning?.defaultEffort
+          // RC2 的鼠标模型行只传模型 ID，沿用原生目录的默认等级以匹配键盘选择。
+          const reasoningEffort = selection.reasoningEffort ?? defaultEffort
+          return select({ ...selection, ...(reasoningEffort != null && { reasoningEffort }) })
+        },
       }
-      const unsubscribe = scope.on('slots/changed', name => { if (name === modelSlot) sync() })
-      sync()
-      return () => { unsubscribe(); restore?.() }
-    })
-  })
+    }
+    function CodexPicker(props) {
+      const editable = props.useSession(canChangeModel)
+      return createElement(NativePicker, { ...props, locked: props.locked || !editable })
+    }
+    const Picker = aggregate ? function HarnessPicker({ codexModelPicker, ...props }) {
+      return createElement(codexModelPicker ? CodexPicker : NativePicker, props)
+    } : CodexPicker
+    return { inject: picker, component: Picker }
+  }))
   return { modelCatalog, loadModelCatalog }
 }

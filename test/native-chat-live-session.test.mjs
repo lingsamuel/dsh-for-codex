@@ -70,6 +70,46 @@ function provideCodexControllers(ctx, catalog) {
   controllers.start()
 }
 
+test('聚合页的 Codex 目录就绪时由 DSH 导航继续恢复原会话', () => {
+  const opened = []
+  const store = createSnapshotStore({
+    projects: [], threads: [{ id: 'same-id', cwd: '/workspace' }], workspacePaths: {},
+    newThreadIds: [], childThreads: {},
+  })
+  const uiWorkspace = {
+    selection: createSnapshotStore({ sessionId: 'same-id' }),
+    openSession: sessionId => opened.push(sessionId),
+  }
+  const ctx = {
+    slots: { subscribe() {} },
+    effect: install => install(),
+    inject(_dependencies, install) { install({ ...ctx, uiWorkspace }) },
+  }
+  const codex = createCodexControllers(ctx, { store }, undefined, undefined, true)
+  codex.start()
+  assert.deepEqual(opened, [])
+  assert.equal(codex.sessions.list.getSnapshot().phase, 'ready')
+  assert.deepEqual(codex.sessions.list.getSnapshot().ids, ['same-id'])
+})
+
+test('混排页的原生问答按发起会话交回 DSH', async t => {
+  const nativeAnswer = t.mock.fn(async () => ({ ok: true, value: true }))
+  const questions = { answer: nativeAnswer }
+  const ctx = {
+    effect: install => { const stop = install(); if (stop) t.after(stop) },
+    get: name => { assert.equal(name, 'remote.userQuestions'); return questions },
+    locale: { register() {}, bind: () => key => key },
+    slots: { inject() {}, entries: () => [] },
+    on: () => () => {},
+    inject(deps, install) { if (deps.includes('sessions')) install(this) },
+    sessions: { binding: () => undefined },
+  }
+  installCodexQuestions(ctx, id => id.startsWith('codex:') ? id.slice(6) : undefined)
+  const form = { answers: [{ id: 'answer', selected: ['first'] }] }
+  assert.deepEqual(await questions.answer('same-id', 'same-call', form), { ok: true, value: true })
+  assert.deepEqual(nativeAnswer.mock.calls.map(call => call.arguments), [['same-id', 'same-call', form]])
+})
+
 function mockTransport(t, sources = []) {
   const original = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch }
   globalThis.window = new EventTarget()

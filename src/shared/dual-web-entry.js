@@ -1,19 +1,25 @@
 export const codexFileScopePrefix = 'codex:'
 export const nativeSessionClient = '@deepseek-ai/dsh-api-session-controller'
+export const nativeControllerPackages = {
+  sessions: nativeSessionClient,
+  workspaces: '@deepseek-ai/dsh-api-workspace-controller',
+}
 export const codexClientReloadEvent = 'dsh-codex:client-reload'
 
-/** 同源的 DSH 与 Codex 页面各自恢复终端的标签绑定和待关闭操作。 */
-export function installCodexStorageScope(local, prototype) {
-  const terminalPrefixes = ['dsh.terminal.binding.v1.', 'dsh.terminal.close.v1.']
-  const prefixes = ['dsh.conversation.', ...terminalPrefixes]
-  const codexPrefix = prefix => 'dsh.codex.' + prefix.slice(4)
+/** 独立保存各入口的当前会话和终端。纯 Codex 页沿用原有草稿存储。 */
+export function installCodexStorageScope(local, prototype, mode = 'codex') {
+  const closePrefix = 'dsh.terminal.close.v1.'
+  const terminalPrefixes = ['dsh.terminal.binding.v1.', closePrefix]
+  const prefixes = mode === 'codex' ? ['dsh.conversation.', ...terminalPrefixes] : terminalPrefixes
+  const modePrefix = prefix => `dsh.${mode}.` + prefix.slice(4)
+  let closeRoutingReady = mode !== 'aggregate'
   for (const method of ['getItem', 'setItem', 'removeItem']) {
     const original = prototype[method]
     prototype[method] = function (key, ...args) {
       if (this !== local || typeof key !== 'string') return original.call(this, key, ...args)
       const prefix = prefixes.find(prefix => key.startsWith(prefix))
-      if (prefix) key = codexPrefix(prefix) + key.slice(prefix.length)
-      else if (key === 'dsh.sessions.current') key = 'dsh.codex.sessions.current'
+      if (prefix) key = modePrefix(prefix) + key.slice(prefix.length)
+      else if (key === 'dsh.sessions.current') key = modePrefix(key)
       return original.call(this, key, ...args)
     }
   }
@@ -22,18 +28,33 @@ export function installCodexStorageScope(local, prototype) {
     const key = indexKey.call(this, index)
     if (this !== local || key === null) return key
     for (const prefix of terminalPrefixes) {
-      const codex = codexPrefix(prefix)
-      if (key.startsWith(codex)) return prefix + key.slice(codex.length)
+      const codex = modePrefix(prefix)
+      if (key.startsWith(codex)) {
+        if (prefix === closePrefix && !closeRoutingReady) return null
+        return prefix + key.slice(codex.length)
+      }
       if (key.startsWith(prefix)) return null
     }
     return key
+  }
+  if (mode === 'aggregate') return () => {
+    if (closeRoutingReady) return []
+    closeRoutingReady = true
+    // 原生终端构造时会立即重放。混排的关闭记录由已经装好来源路由的控制器补发。
+    const savedPrefix = modePrefix(closePrefix)
+    const pending = []
+    for (let index = 0; index < local.length; index++) {
+      const key = indexKey.call(local, index)
+      if (key?.startsWith(savedPrefix)) pending.push(key.slice(savedPrefix.length))
+    }
+    return pending
   }
 }
 
 export const conflictingClientPackages = new Set([
   nativeSessionClient,
   '@deepseek-ai/dsh-api-job-controller',
-  '@deepseek-ai/dsh-api-workspace-controller',
+  nativeControllerPackages.workspaces,
   '@deepseek-ai/dsh-client-file-upload',
   '@deepseek-ai/dsh-client-ui-brand-official',
   '@deepseek-ai/dsh-client-ui-agent-preset',
@@ -59,8 +80,9 @@ export function selectCodexBoot(graph, excluded = conflictingClientPackages) {
 }
 
 /** 在原生客户端装配前接入，启动和热更新都采用当前页面的插件清单。 */
-export function installCodexGraphSync(loader, boot, adapterId, selectGraph, requestReload) {
-  const adapterRev = boot.entries.find(entry => entry.id === adapterId)?.rev
+export function installCodexGraphSync(loader, boot, adapterId, selectGraph, requestReload, controllerIds = [], prepareEntries) {
+  const revision = (graph, id) => graph.entries.find(entry => entry?.id === id)?.rev
+  const tracked = new Map([adapterId, ...controllerIds].map(id => [id, revision(boot, id)]))
   const create = loader.create
   let reloadRequested = false
 
@@ -75,17 +97,50 @@ export function installCodexGraphSync(loader, boot, adapterId, selectGraph, requ
   loader.create = function (...args) {
     const modules = create.apply(this, args)
     const { entries } = modules
+    prepareEntries?.(entries)
     const sync = entries.sync.bind(entries)
     const reload = entries.reload.bind(entries)
     entries.sync = graph => {
       // 由 DSH 自己识别 Host 版本变化及未知格式，避免用旧页的装配规则解释新版本。
       if (graph?.release?.version !== boot.release?.version || graph?.release?.commit !== boot.release?.commit
         || !Array.isArray(graph?.entries) || !Array.isArray(graph.batches)) return sync(graph)
-      // 会话视图仍持有 Codex adapter。先刷新文档才能完整释放旧绑定及对应的视图。
-      if (graph.entries.find(entry => entry?.id === adapterId)?.rev !== adapterRev) return reloadPage()
+      // 会话视图仍持有控制器。先刷新文档才能完整释放绑定及对应的视图。
+      for (const [id, rev] of tracked) {
+        if (revision(graph, id) !== rev) return reloadPage()
+      }
       return sync(selectGraph(graph))
     }
-    entries.reload = (id, rev) => id === adapterId && rev !== adapterRev ? reloadPage() : reload(id, rev)
+    entries.reload = (id, rev) => tracked.has(id) && rev !== tracked.get(id) ? reloadPage() : reload(id, rev)
     return modules
   }
+}
+
+/** 让 DSH Loader 创建和管理官方控制器，只隔离它们所提供的同名服务。 */
+export function isolateNativeControllerEntries(entries, packages) {
+  const providers = new Map(Object.entries(packages).map(([service, id]) => [id, { service, ...Promise.withResolvers() }]))
+  const start = entries.start
+  entries.start = function (loader, manifest) {
+    for (const [id, provider] of providers) {
+      if (!manifest.plugins.some(plugin => plugin.id === id)) provider.resolve()
+    }
+    const create = loader.create
+    loader.create = async function (options, ...args) {
+      const provider = providers.get(options.name)
+      if (!provider) return create.call(this, options, ...args)
+      options.isolate = { ...options.isolate, [provider.service]: true }
+      try {
+        const id = await create.call(this, options, ...args)
+        // 创建条目即可取得作用域。等待整个图启动会让聚合插件反过来等待自身。
+        const entry = this.resolve(id)
+        provider.resolve(entry.fiber && entry.ctx)
+        return id
+      } catch (error) {
+        provider.resolve()
+        throw error
+      }
+    }
+    return start.call(this, loader, manifest)
+  }
+  return Promise.all([...providers.values()].map(({ service, promise }) => promise.then(scope => [service, scope])))
+    .then(Object.fromEntries)
 }

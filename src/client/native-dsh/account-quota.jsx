@@ -111,10 +111,10 @@ function AccountQuota({ store, active, t }) {
 }
 
 /** 额度是账户数据。只有 Codex 会话绑定使用该插槽，原生 DSH 会话没有额度入口。 */
-export function installAccountQuota(ctx, store) {
+export function installAccountQuota(ctx, store, ownsSession = () => true) {
   ctx.effect(() => ctx.locale.register(locale, copy))
   ctx.inject(['sessions'], scope => scope.slots.inject(slot, () => scope.slots.register({
     name: slot, id: 'codex-account-quota', order: 100, locale,
-    inject: sessionId => ({ store, active: Boolean(scope.sessions.binding(sessionId)) }),
+    inject: sessionId => ({ store, active: ownsSession(sessionId) && Boolean(scope.sessions.binding(sessionId)) }),
   }, AccountQuota)))
 }

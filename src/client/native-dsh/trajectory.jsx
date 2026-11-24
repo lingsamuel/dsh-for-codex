@@ -2,6 +2,7 @@ import { useCallback, useSyncExternalStore } from 'react'
 import { TrajectoryView } from '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx'
 import { trajectoryTurnNumber } from '../native-chat/trajectory.js'
 import { adaptSlot } from './slot-adapter.js'
+import { codexNativeSessionId } from './codex-session-id.js'
 
 const locale = 'codex.trajectory'
 const labels = {
@@ -26,14 +27,16 @@ function CodexTrajectory({ eventSource, label, native: Native, t, ...props }) {
 }
 
 /** 复用 DSH 的轨迹注册与检查器，在 Codex 页面提供原生事件坐标。 */
-export function installTrajectory(ctx) {
+export function installTrajectory(ctx, aggregate = false) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const label = ctx.locale.bind(locale)
   ctx.inject(['sessions'], scope => adaptSlot(scope, 'conversation.view', entry => entry.options.id === 'trajectory',
     (inject, Native) => ({
-      inject: (sessionId, ...args) => ({
-        ...inject(sessionId, ...args), codexEventSource: scope.sessions.binding(sessionId)?.eventSource,
-      }),
+      inject: (sessionId, ...args) => {
+        const props = inject(sessionId, ...args)
+        if (aggregate && codexNativeSessionId(sessionId) === undefined) return props
+        return { ...props, codexEventSource: scope.sessions.binding(sessionId)?.eventSource }
+      },
       component: ({ codexEventSource, ...props }) => codexEventSource
         ? <CodexTrajectory {...props} eventSource={codexEventSource} label={label} native={Native} />
         : <Native {...props} />,

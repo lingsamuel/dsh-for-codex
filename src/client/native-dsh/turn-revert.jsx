@@ -80,15 +80,17 @@ function RevertOverlay({ useRevertRequest, close, t }) {
 }
 
 /** 回退沿用 DSH 回复操作栏的显隐规则，页面层的确认框独立于历史刷新。 */
-export function installTurnRevert(ctx) {
+export function installTurnRevert(ctx, nativeThreadId = id => id) {
   const request = createSnapshotStore(null)
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['sessions'], scope => {
     scope.slots.inject(actions, () => scope.slots.register({
       name: actions, id: 'codex-turn-revert', locale,
-      inject: threadId => ({
+      inject: sessionId => ({
+        threadId: nativeThreadId(sessionId),
         requestRevert(messageId) {
-          const session = scope.sessions.binding(threadId)?.session
+          const threadId = nativeThreadId(sessionId)
+          const session = scope.sessions.binding(sessionId)?.session
           const beforeTurnId = session?.finishedTurnOfReply(messageId)
           const headTurnId = session?.latestTurnId()
           if (beforeTurnId && headTurnId) {
@@ -97,7 +99,7 @@ export function installTurnRevert(ctx) {
           }
         },
       }),
-    }, TurnRevert))
+    }, props => props.threadId === undefined ? null : <TurnRevert {...props} />))
   })
   ctx.slots.inject(overlay, () => ctx.slots.register({
     name: overlay, id: 'codex-turn-revert-confirm', locale,

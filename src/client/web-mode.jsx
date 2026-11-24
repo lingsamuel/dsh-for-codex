@@ -15,8 +15,8 @@ const copy = {
   zh: {
     mode: '启用 Codex 模式', switchDsh: '切换到 DSH', settings: 'Web 模式', exclusive: 'Codex 独占',
     exclusiveHelp: '所有标签页统一进入 Codex，隐藏侧栏模式开关。',
-    coexist: '允许标签页使用不同模式', coexistHelp: '各标签页可通过地址选择 DSH 或 Codex。',
-    openDsh: '在新标签页打开 DSH', openCodex: '在新标签页打开 Codex',
+    coexist: '允许标签页使用不同模式', coexistHelp: '各标签页可打开 DSH、Codex 或聚合页面。',
+    openDsh: '在新标签页打开 DSH', openCodex: '在新标签页打开 Codex', openAggregate: '在新标签页打开聚合',
     reload: '重新加载', changed: '实例模式已改变，请重新加载当前页面。',
     pluginChanged: 'DSH Codex 插件已变更，请重新加载当前页面。',
     unavailable: '无法读取 Web 模式设置。', submission: '请等待当前的提交完成。',
@@ -27,8 +27,8 @@ const copy = {
   en: {
     mode: 'Enable Codex mode', switchDsh: 'Switch to DSH', settings: 'Web mode', exclusive: 'Codex only',
     exclusiveHelp: 'Open every tab in Codex and hide the sidebar mode switch.',
-    coexist: 'Allow different modes in each tab', coexistHelp: 'Use the address to open DSH or Codex in individual tabs.',
-    openDsh: 'Open DSH in a new tab', openCodex: 'Open Codex in a new tab',
+    coexist: 'Allow different modes in each tab', coexistHelp: 'Open DSH, Codex, or the combined view in individual tabs.',
+    openDsh: 'Open DSH in a new tab', openCodex: 'Open Codex in a new tab', openAggregate: 'Open combined view in a new tab',
     reload: 'Reload', changed: 'The instance mode changed. Reload this page to continue.',
     pluginChanged: 'The DSH Codex plugin changed. Reload this page to continue.',
     unavailable: 'Could not read Web mode settings.', submission: 'Wait for the current submission to finish.',
@@ -100,9 +100,9 @@ function ModeSettings({ state, change, t }) {
       </div>
     </div>)}
     {coexist && !exclusive && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
-      {['dsh', 'codex'].map(mode => <Button key={mode} size="sm" variant="outline"
+      {[['dsh', 'openDsh'], ['codex', 'openCodex'], ['aggregate', 'openAggregate']].map(([mode, label]) => <Button key={mode} size="sm" variant="outline"
         onClick={() => window.open(entryUrl(mode), '_blank', 'noopener')}>
-        {t(mode === 'codex' ? 'openCodex' : 'openDsh')}
+        {t(label)}
       </Button>)}
     </div>}
     {error && <p role="alert" style={{ ...description, color: 'var(--dsw-alias-label-error)' }}>{error}</p>}

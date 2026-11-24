@@ -8,6 +8,7 @@ import { directoryTitle, writeConversationAction, writeThreadAction } from '../a
 import { workspaceProjectId } from '../workspaces.js'
 import { searchResultLimit } from '../thread-search.js'
 import { isLocalSessionId, worktreeSelection } from '../../shared/local-session.js'
+import { codexDisplaySessionId } from './codex-session-id.js'
 
 const flatSessionOrderKey = '__flat_session_order__'
 const workspaceSlot = 'sidebar.workspaces'
@@ -82,7 +83,8 @@ function codexBinding(ctx, thread, catalog, modelDrafts, permissionDrafts, workt
 }
 
 /** 构造 Codex 的 DSH 控制器。注册完成后再接续导航，避免原生恢复先读到未初始化的目录。 */
-export function createCodexControllers(ctx, catalog, withForkFeedback, moveSidebarTerminals) {
+export function createCodexControllers(ctx, catalog, withForkFeedback, moveSidebarTerminals, aggregate = false) {
+  const displaySessionId = aggregate ? codexDisplaySessionId : id => id
   const savedDrafts = readLocalSessions()
   const localSessions = createSnapshotStore(savedDrafts.map(localThread))
   const worktreeDrafts = createSnapshotStore(new Map(savedDrafts.filter(draft => draft.worktree).map(draft => [draft.id, draft.worktree])))
@@ -157,13 +159,15 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
     if (viewState.orderBy !== 'manual') return
 
     const { sessions, workspaces } = projected.getSnapshot()
+    const visibleWorkspaces = aggregate ? ctx.get('workspaces')?.list.getSnapshot().items ?? [] : workspaces.items
     const orders = {}
     for (const id of arrivals) {
       if (!sessions.byId[id] || sessions.byId[id].blank || workspaces.archivedSessionIds.includes(id)) continue
-      const workspace = workspaces.items.find(item => item.sessionIds.includes(id))
+      const displayId = displaySessionId(id)
+      const workspace = visibleWorkspaces.find(item => item.sessionIds.includes(displayId))
       for (const key of [workspace?.workspaceId ?? '', flatSessionOrderKey]) {
         const order = orders[key] ?? viewState.sessionOrderByAccount[key] ?? []
-        if (!order.includes(id)) orders[key] = [id, ...order]
+        if (!order.includes(displayId)) orders[key] = [displayId, ...order]
       }
     }
     // 复用侧栏保存顺序的操作，置顶分区继续由 DSH 生成。
@@ -222,10 +226,12 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
           setTimeout(() => {
             if (catalog.store.getSnapshot().selected?.id === id && navigation) {
               // 在主视图绑定之前接续气泡；实际打开会话时再启动历史连接。
-              const reference = handoff && sessions.retain(thread.id, { source: 'submission', connection: false })
+              const target = displaySessionId(thread.id)
+              const targetSessions = aggregate ? ctx.get('sessions') : sessions
+              const reference = handoff && targetSessions.retain(target, { source: 'submission', connection: false })
               try {
                 handoff?.(reference.binding.session)
-                navigation.openSession(thread.id)
+                navigation.openSession(target)
               } finally {
                 reference?.release()
               }
@@ -297,7 +303,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
         catalog.acceptThread(thread, workspacePaths, true)
         onCreated?.(thread.id)
         // 仅显示归档时侧栏会滤掉新分支，归档菜单分叉也直接打开结果。
-        if (archived && atSeq === undefined) navigation?.openSession(thread.id)
+        if (archived && atSeq === undefined) navigation?.openSession(displaySessionId(thread.id))
         return thread.id
       }
       return withForkFeedback ? withForkFeedback(archived, perform) : perform()
@@ -348,10 +354,19 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
   function start() {
     ctx.effect(() => projected.subscribe(syncSessions))
     ctx.effect(() => ctx.slots.subscribe(workspaceSlot, syncManualOrder))
+    if (aggregate) {
+      // 混排页由原生 DSH 导航恢复当前会话。Codex 目录独立更新，避免较慢的后端抢占已打开的 DSH 会话。
+      initialization = 'ready'
+      syncSessions()
+    }
     ctx.inject(['uiWorkspace', 'layout'], scope => {
       scope.effect(() => {
         const currentNavigation = scope.uiWorkspace
         navigation = currentNavigation
+        const releaseNavigation = () => {
+          if (navigation === currentNavigation) navigation = undefined
+        }
+        if (aggregate) return releaseNavigation
         let startupBinding
         const finishStartup = () => {
           startupBinding = undefined
@@ -388,7 +403,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
         const stop = catalog.store.subscribe(reconcile)
         return () => {
           stop()
-          if (navigation === currentNavigation) navigation = undefined
+          releaseNavigation()
         }
       })
     })

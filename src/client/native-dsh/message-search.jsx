@@ -42,7 +42,7 @@ const searchStyles = `
   ::highlight(${matchHighlight}) { background-color: var(--dsw-alias-state-warn-secondary); }
 `
 
-function MessageSearch({ sessionId, findMessage, useSession, t }) {
+function MessageSearch({ sessionId, threadId, findMessage, useSession, t }) {
   const historyMode = useSession(state => state.historyMode)
   const [open, setOpen] = useState(false)
   const [text, setText] = useState('')
@@ -83,7 +83,7 @@ function MessageSearch({ sessionId, findMessage, useSession, t }) {
     if (!searchTerm) return
     if (!cursor) setPage(null)
     void run(async signal => {
-      const result = await readPage('search-occurrences', { threadId: sessionId, searchTerm, ...(cursor && { cursor }) }, signal)
+      const result = await readPage('search-occurrences', { threadId, searchTerm, ...(cursor && { cursor }) }, signal)
       signal.throwIfAborted()
       setPage(previous => ({ ...result, searchTerm, data: cursor ? [...previous.data, ...result.data] : result.data }))
     })
@@ -168,7 +168,7 @@ function MessageSearch({ sessionId, findMessage, useSession, t }) {
 }
 
 /** 分页历史中的消息定位复用 DSH 对话标题栏与原生弹窗。 */
-export function installMessageSearch(ctx) {
+export function installMessageSearch(ctx, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, copy))
   ctx.effect(() => {
     const style = document.createElement('style')
@@ -180,6 +180,9 @@ export function installMessageSearch(ctx) {
     scope.slots.inject(slot, () => scope.slots.register({
       name: slot, id: 'codex-message-search', order: 20, locale,
       inject: () => ({ findMessage: (id, hit, signal) => scope.sessions.binding(id)?.session.findMessage(hit, signal) }),
-    }, MessageSearch))
+    }, props => {
+      const threadId = nativeThreadId(props.sessionId)
+      return threadId === undefined ? null : <MessageSearch {...props} threadId={threadId} />
+    }))
   })
 }

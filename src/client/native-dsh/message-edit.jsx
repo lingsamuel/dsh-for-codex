@@ -136,7 +136,7 @@ function EditFailure({ useEditFailure, close, t }) {
 }
 
 /** 在用户消息渲染入口增加就地编辑，正常阅读继续走 DSH 的气泡和内容 Factory。 */
-export function installMessageEdit(ctx) {
+export function installMessageEdit(ctx, nativeThreadId = id => id) {
   const failure = createSnapshotStore(null)
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
@@ -153,9 +153,12 @@ export function installMessageEdit(ctx) {
         if (!entry?.component) return
         const Component = entry.component
         const inject = entry.inject
-        const editBinding = (id, ...args) => ({
-          ...inject?.(id, ...args), editSession: scope.sessions.binding(id)?.session, editThreadId: id,
-        })
+        const editBinding = (id, ...args) => {
+          const native = inject?.(id, ...args) ?? {}
+          const editThreadId = nativeThreadId(id)
+          return editThreadId === undefined ? native
+            : { ...native, editSession: scope.sessions.binding(id)?.session, editThreadId }
+        }
         function UserMessage({ editSession: session, editThreadId: threadId, ...props }) {
           if (!session || (kind === 'steering' && !props.node.data.source?.codexGoal)) return <Component {...props} />
           return <EditableUserMessage {...props} Native={Component} session={session} threadId={threadId} tEdit={t}

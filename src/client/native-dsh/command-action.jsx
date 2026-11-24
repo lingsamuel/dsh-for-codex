@@ -19,14 +19,14 @@ export function commandUnavailable(state) {
 }
 
 /** 只在打开需要详情的命令时查询。关闭后取消这次读取。 */
-export function useCommandInfo(sessionId, view, refresh, captureRevision) {
+export function useCommandInfo(threadId, view, refresh, captureRevision) {
   const [read, setRead] = useState(null)
   const [error, setError] = useState('')
   useEffect(() => {
     const abort = new AbortController()
     const { signal } = abort
     const revision = captureRevision?.()
-    readPage('thread-info', { threadId: sessionId, view }, signal).then(data => {
+    readPage('thread-info', { threadId, view }, signal).then(data => {
       if (signal.aborted) return
       setRead({ info: data, revision })
       setError('')
@@ -34,12 +34,12 @@ export function useCommandInfo(sessionId, view, refresh, captureRevision) {
       if (!signal.aborted) setError(failure.message)
     })
     return () => abort.abort()
-  }, [sessionId, view, refresh, captureRevision])
+  }, [threadId, view, refresh, captureRevision])
   return { info: read?.info, revisionAtRead: read?.revision, error }
 }
 
 /** 写请求使用打开面板时的会话。切换会话后，原生操作仍可完成。 */
-export function useCommandAction(session, archived) {
+export function useCommandAction(session, archived, threadId) {
   const inFlight = useRef(false)
   const mounted = useRef(false)
   const [pending, setPending] = useState(false)
@@ -57,7 +57,7 @@ export function useCommandAction(session, archived) {
     const before = session.getSnapshot()
     try {
       const result = await (session.runCommand?.(parameters)
-        ?? writeCommandAction({ threadId: session.sessionId, ...parameters, ...(archived && { unarchive: true }) }))
+        ?? writeCommandAction({ threadId, ...parameters, ...(archived && { unarchive: true }) }))
       accept?.(result, before)
     } catch (failure) {
       if (mounted.current) setError(failure.message)

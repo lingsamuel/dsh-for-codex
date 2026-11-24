@@ -3,7 +3,7 @@ export const defaultWebPreferences = Object.freeze({ coexist: true, exclusive: f
 
 export function webModeFor({ coexist, exclusive, defaultMode }, requested) {
   if (exclusive) return 'codex'
-  return coexist && (requested === 'dsh' || requested === 'codex') ? requested : defaultMode
+  return coexist && (requested === 'dsh' || requested === 'codex' || requested === 'aggregate') ? requested : defaultMode
 }
 
 export function canKeepWebPage(settings, patch) {

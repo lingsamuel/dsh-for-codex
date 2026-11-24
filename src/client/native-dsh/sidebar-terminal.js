@@ -1,12 +1,15 @@
 import { isLocalSessionId, worktreeSelection } from '../../shared/local-session.js'
 import { codexTerminalDescriptors, codexTerminalNamespace, encodeTerminalScope } from '../../shared/sidebar-terminals.js'
+import { codexDisplaySessionId, codexNativeSessionId } from './codex-session-id.js'
 import { replaceMethod } from './replace-method.js'
 
 const launchMethods = new Set(['environment', 'shells', 'create'])
 
-/** 原生终端界面继续持有自己的模型，只有 Codex 页面把它的请求导向 Codex Host。 */
-export function installSidebarTerminals(ctx) {
+/** 原生终端界面持有会话模型，Codex 终端使用独立的 Host 服务。 */
+export function installSidebarTerminals(ctx, aggregate = false) {
   const handoffs = new Map()
+  const sourceId = id => aggregate ? codexNativeSessionId(id) : id
+  const displayId = id => aggregate ? codexDisplaySessionId(id) : id
   ctx.inject(['remote', 'remote.terminal', 'typert'], async scope => {
     const native = scope.remote.terminal
     const descriptors = codexTerminalDescriptors(scope.typert.remotes.list())
@@ -14,9 +17,14 @@ export function installSidebarTerminals(ctx) {
     const mounted = scope.remote.$mount({ package: 'dsh-for-codex-terminal', descriptors })
     const namespace = 'remote.' + codexTerminalNamespace
     // 原生模型在挂载时也会重试之前没有收到回执的关闭操作。
-    const restoreClose = replaceMethod(native, 'close', async (...args) => {
-      await mounted
-      return scope.get(namespace).close(...args)
+    const close = native.close
+    const restoreClose = replaceMethod(native, 'close', (id, ...args) => {
+      const sessionId = sourceId(id)
+      if (sessionId === undefined) return close.call(native, id, ...args)
+      return mounted.then(() => scope.get(namespace).close(sessionId, ...args))
+    })
+    if (aggregate) scope.inject(['webTerminals'], ready => {
+      for (const id of globalThis.__DSH_RESUME_TERMINAL_CLOSES__?.() ?? []) ready.webTerminals.retryClose(id)
     })
     let unmount
     try {
@@ -26,15 +34,19 @@ export function installSidebarTerminals(ctx) {
       throw error
     }
     const terminal = scope.get(namespace)
-    const restore = descriptors.filter(({ method }) => method !== 'close').map(({ method }) =>
-      replaceMethod(native, method, (id, ...args) => {
-        if (!launchMethods.has(method) || !isLocalSessionId(id)) return terminal[method](id, ...args)
+    const restore = descriptors.filter(({ method }) => method !== 'close').map(({ method }) => {
+      const invoke = native[method]
+      return replaceMethod(native, method, (id, ...args) => {
+        const sessionId = sourceId(id)
+        if (sessionId === undefined) return invoke.call(native, id, ...args)
+        if (!launchMethods.has(method) || !isLocalSessionId(sessionId)) return terminal[method](sessionId, ...args)
         const sessions = scope.get('sessions')
         const draft = sessions?.list.getSnapshot().byId[id]
         const choice = draft && sessions.binding(id)?.session?.worktreeDraft?.getSnapshot()
-        const address = handoffs.get(id) ?? (draft ? encodeTerminalScope(id, draft.cwd, worktreeSelection(choice)) : id)
+        const address = handoffs.get(id) ?? (draft ? encodeTerminalScope(sessionId, draft.cwd, worktreeSelection(choice)) : sessionId)
         return terminal[method](address, ...args)
-      }))
+      })
+    })
     scope.effect(() => async () => {
       restoreClose()
       restore.forEach(dispose => dispose())
@@ -42,7 +54,9 @@ export function installSidebarTerminals(ctx) {
     })
   })
 
-  return async (draftId, { id: threadId, cwd }) => {
+  return async (sourceDraftId, { id: sourceThreadId, cwd }) => {
+    const draftId = displayId(sourceDraftId)
+    const threadId = displayId(sourceThreadId)
     const sidebar = ctx.get('sidebarRight')
     const terminals = ctx.get('webTerminals')
     if (!sidebar || !terminals) return
@@ -56,8 +70,8 @@ export function installSidebarTerminals(ctx) {
     const source = sessions?.list.getSnapshot().byId[draftId]
     const choice = sessions?.binding(draftId)?.session?.worktreeDraft?.getSnapshot()
     // 首发已消费所提交的 Worktree 选择。仍在启动的终端可以用回执目录继续。
-    handoffs.set(draftId, choice && source ? encodeTerminalScope(draftId, source.cwd, worktreeSelection(choice))
-      : encodeTerminalScope(draftId, cwd))
+    handoffs.set(draftId, choice && source ? encodeTerminalScope(sourceDraftId, source.cwd, worktreeSelection(choice))
+      : encodeTerminalScope(sourceDraftId, cwd))
     try {
       await Promise.all(tabs.map(async tab => {
         const params = sidebar.tabDomain.occurrence(draftId, tab).navigation.getSnapshot().params

@@ -182,20 +182,20 @@ function WorktreePicker({ thread, draft, choice, project, home, idleBlock, setDr
   </>
 }
 
-function WorktreeButton({ sessionId, useSession, useProjection, useWorktreeDraft, useCodexHistory, useSessions, useWorkspaces, useHost,
+function WorktreeButton({ sessionId, threadId, useSession, useProjection, useWorktreeDraft, useCodexHistory, useSessions, useWorkspaces, useHost,
   useBackgroundTerminals, setDraft, publishThread, openWorktree, t }) {
   const choice = useWorktreeDraft(value => value)
-  const native = useCodexHistory(snapshot => snapshot.threads.find(value => value.id === sessionId))
+  const native = useCodexHistory(snapshot => snapshot.threads.find(value => value.id === threadId))
   const project = useWorkspaces(snapshot => snapshot.items.find(item => item.sessionIds.includes(sessionId))?.path)
   const home = useHost(facts => facts?.home)
   const draft = useSession(state => Boolean(state.blank))
   const local = useSession(state => Boolean(state.localDraft))
   const cwd = useSessions(snapshot => snapshot.byId[sessionId]?.cwd)
-  const thread = native ?? (local ? { id: sessionId, cwd } : undefined)
+  const thread = native ?? (local ? { id: threadId, cwd } : undefined)
   const canChange = useSession(state => state.openState === 'open' && !state.archived && !state.subagent && state.canAcceptDirectInput !== false)
   const active = useSession(state => state.live?.status?.type === 'active' || Boolean(state.pendingSubmissions?.length))
   const queued = useProjection('inbox', inbox => Boolean(inbox?.['next-turn']?.length))
-  const background = useBackgroundTerminals(value => Boolean(value.get(sessionId)?.length))
+  const background = useBackgroundTerminals(value => Boolean(value.get(threadId)?.length))
   if (!thread?.cwd || !canChange) return null
   const idleBlock = active ? 'active' : queued ? 'queue' : background ? 'background' : undefined
   return <WorktreePicker key={JSON.stringify([sessionId, thread.cwd, draft])}
@@ -204,7 +204,7 @@ function WorktreeButton({ sessionId, useSession, useProjection, useWorktreeDraft
 }
 
 /** 输入栏为新会话保存启动目录，为已有会话发起目录切换确认。 */
-export function installWorktrees(ctx, catalog) {
+export function installWorktrees(ctx, catalog, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['sessions', 'remote'], scope => {
     const host = { getSnapshot: () => scope.remote.$host, subscribe: listener => scope.on('connection/reset', listener) }
@@ -212,11 +212,13 @@ export function installWorktrees(ctx, catalog) {
     ctx.slots.inject(name, () => ctx.slots.register({
       name, id: 'codex-worktrees', order: 30, locale,
       inject: sessionId => {
+        const threadId = nativeThreadId(sessionId)
+        if (threadId === undefined) return {}
         const { worktreeDraft, openWorktree } = scope.sessions.binding(sessionId).session
-        return { openWorktree, setDraft: worktreeDraft.set, hooks: { worktreeDraft, host, backgroundTerminals: catalog.backgroundTerminals },
+        return { openWorktree, threadId, setDraft: worktreeDraft.set, hooks: { worktreeDraft, host, backgroundTerminals: catalog.backgroundTerminals },
           publishThread: ({ thread, workspacePaths }) => catalog.acceptThread(thread, workspacePaths),
         }
       },
-    }, WorktreeButton))
+    }, props => props.threadId === undefined ? null : <WorktreeButton {...props} />))
   })
 }

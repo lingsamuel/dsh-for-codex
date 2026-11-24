@@ -1,5 +1,7 @@
-/** 在独立 Profile 内沿用 DSH 的状态源，用 Codex 回执取代本地完成推断。 */
-export function installUnreadStatus(status, catalog) {
+import { codexDisplaySessionId, codexNativeSessionId } from './codex-session-id.js'
+
+/** 沿用 DSH 的状态源，Codex 会话的未读以原生回执为准。 */
+export function installUnreadStatus(status, catalog, aggregate = false) {
   // 当前 DSH 把同一对象给侧栏和搜索，根 Hook 不允许同名注册。
   const { getSnapshot, subscribe } = status
   let previousStatus
@@ -11,9 +13,13 @@ export function installUnreadStatus(status, catalog) {
     if (previousStatus === base && previousUnread === unreadIds) return snapshot
     previousStatus = base
     previousUnread = unreadIds
-    const unread = new Set(unreadIds)
+    const unread = new Set(aggregate ? unreadIds.map(codexDisplaySessionId) : unreadIds)
     snapshot = new Map()
     for (const [id, value] of base) {
+      if (aggregate && codexNativeSessionId(id) === undefined) {
+        snapshot.set(id, value)
+        continue
+      }
       const completionUnread = unread.delete(id)
       snapshot.set(id, completionUnread === value.completionUnread ? value : { ...value, completionUnread })
     }
@@ -40,7 +46,7 @@ export function describeLiveStatus({ mode = 'history', reconnecting, status, las
 }
 
 /** 向 DSH 发布 Codex 的等待标记。Codex 保留实际请求，释放标记无需替用户处理。 */
-export function publishPendingStatus(catalog, publish) {
+export function publishPendingStatus(catalog, publish, aggregate = false) {
   const published = new Map()
   let sequence = 0
 
@@ -49,8 +55,9 @@ export function publishPendingStatus(catalog, publish) {
     for (const { id, status } of catalog.getSnapshot().threads) {
       if (status?.type !== 'active') continue
       // 沿用 DSH 问答优先于审批的顺序。Codex 全局状态只提供类型，不提供可回复的请求。
-      if (status.activeFlags?.includes('waitingOnUserInput')) pending.set(id, 'question')
-      else if (status.activeFlags?.includes('waitingOnApproval')) pending.set(id, 'approval')
+      const displayId = aggregate ? codexDisplaySessionId(id) : id
+      if (status.activeFlags?.includes('waitingOnUserInput')) pending.set(displayId, 'question')
+      else if (status.activeFlags?.includes('waitingOnApproval')) pending.set(displayId, 'approval')
     }
     for (const [id, { kind, remove }] of published) {
       if (pending.get(id) === kind) continue

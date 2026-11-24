@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import test from 'node:test'
+import { transformSync } from 'esbuild'
+
+const storeModule = `data:text/javascript,${encodeURIComponent(`
+  export function createSnapshotStore(initial) {
+    let value = initial
+    const listeners = new Set()
+    function set(next) { value = next; for (const listener of listeners) listener() }
+    return { getSnapshot: () => value, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) }, set,
+      update(edit) { const next = structuredClone(value); edit(next); set(next) } }
+  }
+`)}`
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
+    const source = {
+      react: `export const createElement = (type, props, ...children) => ({ type, props, children });
+        export const useCallback = value => value, useSyncExternalStore = (_subscribe, snapshot) => snapshot()`,
+      'react/jsx-runtime': 'export const jsx = (type, props) => ({ type, props }), jsxs = jsx',
+      '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null',
+      './model-default-settings.jsx': 'export function installModelDefaultSettings() {}',
+      './codex-settings.jsx': "export const codexSettingsItem = 'settings.codex.item'",
+      '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx': 'export function TrajectoryView() {}',
+    }[specifier]
+    if (source) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` }
+    return next(specifier, context)
+  },
+  load(url, context, next) {
+    const loader = /\.(jsx|tsx|ts)$/.exec(url)?.[1]
+    if (!loader) return next(url, context)
+    const { code } = transformSync(readFileSync(new URL(url), 'utf8'), { loader, jsx: 'automatic' })
+    return { format: 'module', shortCircuit: true, source: code }
+  },
+})
+const { installModelPicker } = await import('../src/client/native-dsh/model-picker.js')
+const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
+const { installTrajectory } = await import('../src/client/native-dsh/trajectory.jsx')
+hook.deregister()
+const { createSnapshotStore } = await import(storeModule)
+
+const rawId = 'same'
+const displayId = 'codex:same'
+
+function controls(t, { remote, session, entries, fetch }) {
+  const disposers = []
+  const owner = new AbortController()
+  const binding = { session, ctx: { effect: activate => disposers.push(activate()) } }
+  const registrations = new Map()
+  const commands = new Map()
+  const originalDocument = globalThis.document
+  globalThis.document = { baseURI: 'http://dsh.test/' }
+  t.mock.method(globalThis, 'fetch', fetch)
+  t.after(() => {
+    owner.abort()
+    for (const dispose of disposers.reverse()) dispose?.()
+    globalThis.document = originalDocument
+  })
+  const ctx = {
+    remote,
+    connection: { generation: createSnapshotStore(0) },
+    get: key => key === 'remote.permissionPresets' ? remote.permissionPresets : undefined,
+    sessions: {
+      list: createSnapshotStore({ byId: { [rawId]: { cwd: '/dsh' }, [displayId]: { cwd: '/codex' } } }),
+      binding: id => id === displayId ? binding : undefined,
+      subagentAddress: () => undefined,
+    },
+    locale: { bind: () => key => key, register: () => () => {} },
+    slots: {
+      entries: name => entries[name] ? [entries[name]] : [],
+      inject: (_name, activate) => activate(),
+      register(options, component) {
+        registrations.set(options.id, { ...options, component })
+        return () => registrations.delete(options.id)
+      },
+    },
+    commandUi: { register: command => { commands.set(command.name, command); return () => commands.delete(command.name) } },
+    on: () => () => {},
+    effect: activate => disposers.push(activate()),
+    inject(_services, callback) { callback(this) },
+  }
+  return { ctx, commands, binding, registrations, signal: owner.signal }
+}
+
+test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线程', async t => {
+  const state = { live: { mode: 'live', status: { type: 'idle' } } }
+  const modelDraft = { ...createSnapshotStore(undefined), clear() {} }
+  const before = { provider: 'openai', model: 'codex-old' }
+  const after = { provider: 'openai', model: 'codex-new', reasoningEffort: 'high' }
+  const projection = createSnapshotStore({ next: before })
+  const session = {
+    modelDraft, projections: { faceOf: () => projection }, getSnapshot: () => state, subscribe: () => () => {},
+    publishModel: selection => projection.set({ next: selection }),
+  }
+  const dshCatalog = { default: { provider: 'dsh', model: 'native-model' }, groups: [{ id: 'dsh', models: [{ id: 'native-model' }] }], failures: [] }
+  const codexCatalog = { default: before, groups: [{ id: 'openai', models: [
+    { id: before.model }, { id: after.model, reasoning: { defaultEffort: 'high', efforts: [] } },
+  ] }], failures: [] }
+  const nativeRequests = []
+  const modelCatalog = async () => ({ ok: true, value: dshCatalog })
+  const selectModel = async selection => { nativeRequests.push(selection); return { ok: true } }
+  const remote = { session: { modelCatalog, selectModel } }
+  const native = { available: true, directory: createSnapshotStore({ groups: dshCatalog.groups }),
+    select: selection => selectModel({ ...selection, sessionId: rawId }) }
+  function NativePicker() {}
+  const slot = { inject: () => native, component: NativePicker }
+  const codexRequests = []
+  const { ctx, commands, signal } = controls(t, { session, remote, entries: { 'conversation.input.model': slot }, async fetch(url, request) {
+    if (url.pathname === '/api/codex/models') return Response.json(codexCatalog)
+    codexRequests.push([url.pathname, JSON.parse(request.body)])
+    return Response.json({ selection: after })
+  } })
+  installModelPicker(ctx, signal, true)
+  const removeCommand = ctx.commandUi.register({ name: 'model', available: () => true })
+  t.after(removeCommand)
+
+  assert.strictEqual(remote.session.modelCatalog, modelCatalog)
+  assert.strictEqual(remote.session.selectModel, selectModel)
+  assert.deepEqual((await remote.session.modelCatalog()).value, dshCatalog)
+  assert.equal(commands.get('model').available({ sessionId: rawId }), true)
+  assert.equal(commands.get('model').available({ sessionId: displayId }), false)
+  assert.strictEqual(slot.inject(rawId), native)
+  assert.strictEqual(slot.component(native).type, NativePicker)
+  await slot.inject(rawId).select(dshCatalog.default)
+
+  const picker = slot.inject(displayId)
+  await picker.load()
+  assert.deepEqual(picker.directory.getSnapshot().groups, codexCatalog.groups)
+  await picker.select({ provider: after.provider, model: after.model })
+  assert.deepEqual(nativeRequests, [{ ...dshCatalog.default, sessionId: rawId }])
+  assert.deepEqual(codexRequests, [['/api/codex/thread-action', { action: 'model', threadId: rawId, ...after }]])
+  assert.deepEqual(projection.getSnapshot().next, after)
+})
+
+test('混排权限读取和修改指向 Codex 原始线程，DSH 菜单及 General 设置继续使用原服务', async t => {
+  const cached = { profileId: ':workspace', source: 'saved' }
+  const selected = { profileId: ':read-only', source: 'runtime' }
+  const projection = createSnapshotStore(undefined)
+  const session = {
+    permissionDraft: { ...createSnapshotStore(undefined), clear() {} },
+    projections: { faceOf: () => projection },
+    getSnapshot: () => ({ openState: 'open', live: { status: { type: 'idle' } } }),
+    publishPermission: permission => projection.set({ permission }),
+  }
+  const catalog = createSnapshotStore({ selected: { id: rawId, cwd: '/codex' } })
+  const dshCatalog = { options: [{ id: 'dsh-permission' }] }
+  const readNative = async () => ({ ok: true, value: dshCatalog })
+  const remote = { permissionPresets: { catalog: readNative } }
+  const nativeRequests = []
+  const native = { hooks: { permissionCatalog: createSnapshotStore(dshCatalog) },
+    select: async target => { nativeRequests.push(target); return true } }
+  function NativePermission() {}
+  const picker = { locale: 'permission.access', inject: () => native, component: NativePermission }
+  const general = { options: { id: 'permission' }, inject: () => native, component: NativePermission }
+  const codexRequests = []
+  const { ctx, registrations, signal } = controls(t, { session, remote,
+    entries: { 'conversation.input.permission': picker, 'settings.general.item': general }, async fetch(url, request) {
+      if (!request.method) {
+        codexRequests.push([url.pathname, Object.fromEntries(url.searchParams)])
+        return Response.json({ profiles: [{ id: ':read-only' }], permission: cached })
+      }
+      codexRequests.push([url.pathname, JSON.parse(request.body)])
+      return Response.json({ permission: selected })
+    } })
+  installPermissions(ctx, catalog, signal, true)
+  await new Promise(setImmediate)
+  assert.strictEqual(remote.permissionPresets.catalog, readNative)
+  assert.deepEqual((await remote.permissionPresets.catalog()).value, dshCatalog)
+  assert.strictEqual(general.inject(), native)
+  assert.strictEqual(general.component, NativePermission)
+  assert.notStrictEqual(registrations.get('permission').inject().hooks.permission, native.hooks.permission)
+  assert.strictEqual(picker.inject(rawId), native)
+  assert.strictEqual(picker.component(native).type, NativePermission)
+  assert.equal(await picker.inject(rawId).select('dsh-permission'), true)
+
+  assert.deepEqual(projection.getSnapshot().permission, cached)
+  const codex = picker.inject(displayId)
+  assert.equal(await codex.select('read-only'), true)
+  assert.deepEqual(projection.getSnapshot().permission, selected)
+  const branch = picker.component({
+    ...codex, useProjection: () => projection.getSnapshot(),
+    usePermissionCatalog: read => read(codex.hooks.permissionCatalog.getSnapshot()),
+    usePermissionDraft: read => read(codex.hooks.permissionDraft.getSnapshot()),
+    useSession: read => read(session.getSnapshot()),
+    useInput: read => read({ phase: 'plain', draft: '' }), t: key => key,
+  })
+  const nativePicker = branch.type(branch.props).children[0]
+  assert.strictEqual(nativePicker.type, NativePermission)
+  assert.deepEqual(nativePicker.props.useProjection('permissions'), { currentValue: 'read-only' })
+  assert.deepEqual(nativeRequests, ['dsh-permission'])
+  assert.deepEqual(codexRequests, [
+    ['/api/codex/permissions', { threadId: rawId }],
+    ['/api/codex/permission-action', { action: 'select', threadId: rawId, profileId: ':read-only' }],
+  ])
+})
+
+test('混排轨迹只读取 Codex 来源的事件投影', t => {
+  function NativeTrajectory() {}
+  const native = { t: key => key }
+  const slot = { options: { id: 'trajectory' }, component: NativeTrajectory, inject: () => native }
+  const { ctx, binding } = controls(t, {
+    entries: { 'conversation.view': slot }, fetch(url) { assert.fail(`意外的网络请求 ${url}`) },
+  })
+  let codexReads = 0
+  binding.eventSource = createSnapshotStore({ hasMore: false, readCodexTrajectory() {
+    codexReads++
+    return { firstTurn: 1, locateTool: () => undefined }
+  } })
+  const bindingFor = ctx.sessions.binding
+  ctx.sessions.binding = id => {
+    assert.equal(id, displayId)
+    return bindingFor(id)
+  }
+  installTrajectory(ctx, true)
+  assert.strictEqual(slot.inject(rawId), native)
+  assert.strictEqual(slot.component(native).type, NativeTrajectory)
+  const adapted = slot.component(slot.inject(displayId))
+  const view = adapted.type(adapted.props)
+  assert.equal(codexReads, 1)
+  assert.equal(view.props.labelTurn(1).compact, '#1')
+})

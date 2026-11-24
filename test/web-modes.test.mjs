@@ -3,26 +3,36 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { createContext, runInContext } from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
+import { Loader } from '@deepseek-ai/cordis-plugin-loader'
+import { build } from 'esbuild'
 import { webModeFor } from '../src/shared/web-mode.js'
 
 const forgePanel = '@deepseek-ai/dsh-experimental-client-ui-forge'
+const adapterId = 'dsh-for-codex'
+const sessionController = '@deepseek-ai/dsh-api-session-controller'
+const workspaceController = '@deepseek-ai/dsh-api-workspace-controller'
+
+class Storage {
+  records = new Map()
+  get length() { return this.records.size }
+  setItem(key, value) { this.records.set(key, value) }
+  getItem(key) { return this.records.get(key) ?? null }
+  removeItem(key) { this.records.delete(key) }
+  key(index) { return [...this.records.keys()][index] ?? null }
+}
 
 test('共存页各自搜集待关闭终端，保留原来的终端 shell 偏好', async () => {
   const { installCodexStorageScope } = await import('../src/shared/dual-web-entry.js')
-  class Storage {
-    records = new Map()
-    setItem(key, value) { this.records.set(key, value) }
-    getItem(key) { return this.records.get(key) ?? null }
-    removeItem(key) { this.records.delete(key) }
-    key(index) { return [...this.records.keys()][index] ?? null }
-  }
-  const local = new Storage()
-  const session = new Storage()
+  class ModeStorage extends Storage {}
+  const local = new ModeStorage()
+  const session = new ModeStorage()
   const prefix = 'dsh.terminal.close.v1.'
   local.setItem(prefix + 'native', 'pending native')
   local.setItem('dsh.terminal.shell', '/bin/zsh')
   session.setItem(prefix + 'session', 'unrelated storage')
-  installCodexStorageScope(local, Storage.prototype)
+  installCodexStorageScope(local, ModeStorage.prototype)
   local.setItem(prefix + 'codex', 'pending codex')
   assert.equal(local.key(0), null)
   assert.equal(local.key(1), 'dsh.terminal.shell')
@@ -33,6 +43,30 @@ test('共存页各自搜集待关闭终端，保留原来的终端 shell 偏好'
   local.removeItem(prefix + 'codex')
   assert.equal(local.records.get(prefix + 'native'), 'pending native')
   assert.equal(session.key(0), prefix + 'session')
+})
+
+test('混排 Codex 的终端关闭记录只有混排页可恢复', async () => {
+  const { installCodexStorageScope } = await import('../src/shared/dual-web-entry.js')
+  class AggregateStorage extends Storage {}
+  class CodexStorage extends Storage {}
+  const native = new Storage()
+  const aggregate = new AggregateStorage()
+  const codex = new CodexStorage()
+  aggregate.records = codex.records = native.records
+  const resume = installCodexStorageScope(aggregate, AggregateStorage.prototype, 'aggregate')
+  installCodexStorageScope(codex, CodexStorage.prototype)
+  const prefix = 'dsh.terminal.close.v1.'
+  native.setItem(prefix + 'dsh', JSON.stringify({ sessionId: 'same-id' }))
+  codex.setItem(prefix + 'codex', JSON.stringify({ sessionId: 'same-id' }))
+  aggregate.setItem(prefix + 'mixed', JSON.stringify({ sessionId: 'codex:same-id' }))
+  const pending = store => [...Array(3)].map((_, index) => store.key(index)).filter(key => key?.startsWith(prefix))
+  assert.deepEqual(pending(native), [prefix + 'dsh'])
+  assert.deepEqual(pending(codex), [prefix + 'codex'])
+  assert.deepEqual(pending(aggregate), [])
+  assert.deepEqual(resume(), ['mixed'])
+  assert.deepEqual(resume(), [])
+  assert.deepEqual(pending(aggregate), [prefix + 'mixed'])
+  assert.equal(JSON.parse(aggregate.getItem(prefix + 'mixed')).sessionId, 'codex:same-id')
 })
 
 async function makeProfile(t, manifest) {
@@ -77,6 +111,132 @@ test('单模式和独占模式覆盖显式 URL，独占优先于保存的默认�
   const dshOnly = { coexist: false, exclusive: false, defaultMode: 'dsh' }
   assert.equal(webModeFor(dshOnly, 'codex'), 'dsh')
   assert.equal(webModeFor({ ...dshOnly, exclusive: true }, 'dsh'), 'codex')
+})
+
+test('混排地址只在共存开启时生效，仍然沿用两个入口的持久默认值', async t => {
+  const { createWebModeRoute, openWebModes } = await import('../src/host/web-mode.mjs')
+  const profile = await makeProfile(t, '{}')
+  const route = createWebModeRoute(await openWebModes(profile))
+  const base = 'http://localhost/api/codex/web-mode'
+  const entry = `${base}?mode=aggregate`
+  const request = async (path = entry, patch) => route.fetch(new Request(path, patch && {
+    method: 'POST', body: JSON.stringify(patch),
+  }))
+  const readMode = async (path, patch) => (await (await request(path, patch)).json()).mode
+
+  assert.equal(await readMode(), 'aggregate')
+  assert.equal(await readMode(base), 'dsh')
+  assert.equal((await request(entry, { defaultMode: 'aggregate' })).status, 400)
+  assert.equal(await readMode(entry, { defaultMode: 'codex' }), 'aggregate')
+  assert.equal(await readMode(base), 'codex')
+  assert.equal(await readMode(entry, { coexist: false }), 'codex')
+  assert.equal(await readMode(entry, { coexist: true }), 'aggregate')
+  assert.equal(await readMode(entry, { exclusive: true }), 'codex')
+  assert.equal(await readMode(entry, { exclusive: false }), 'aggregate')
+})
+
+test('混排入口使用原生启动图，隔离官方服务并从实际 Cordis Loader 取回控制器', async t => {
+  const { installDualWebEntry } = await import('../src/host/dual-web-entry.mjs')
+  const others = 'other-plugin'
+  const graph = {
+    rev: 'initial', release: { version: '0.2.3' },
+    entries: [sessionController, workspaceController, adapterId, others].map(id => ({ id, rev: 'before', url: `./${id}.js` })),
+    batches: [{ phase: 'bootstrap', url: './bundle.js', rev: 'initial', entries: [sessionController, workspaceController, adapterId, others] }],
+  }
+  const scripts = []
+  installDualWebEntry({ inject(_, apply) {
+    apply({ webServer: {}, clientModules: { graphFor: () => graph }, on(name, inject) {
+      assert.equal(name, 'webserver/index-inject')
+      inject(scripts, { principal: { kind: 'owner' } })
+    } })
+  } }, { preferences: { coexist: true, exclusive: false, defaultMode: 'dsh' } })
+
+  class PageStorage extends Storage {}
+  const localStorage = new PageStorage()
+  localStorage.setItem('dsh.sessions.current', 'native selection')
+  localStorage.setItem('dsh.conversation.dsh-session', 'native draft')
+  localStorage.setItem('dsh.codex.conversation.codex-session', 'codex draft')
+  const events = []
+  let entries
+  const page = createContext({
+    URL, location: { href: 'http://localhost/?mode=aggregate' },
+    history: { replaceState: (_, __, next) => assert.fail(`不应改写混排地址 ${next}`) },
+    window: { localStorage, addEventListener() {}, dispatchEvent(event) { events.push(event.type) } },
+    Storage: PageStorage, sessionStorage: new PageStorage(), Event,
+    __DSH_BOOT__: graph, __ModuleLoader__: { create: () => ({ entries }) },
+  })
+  for (const script of scripts.filter(entry => entry.kind === 'script')) runInContext(script.text, page)
+  assert.equal(page.__DSH_CODEX_WEB_MODE__.mode, 'aggregate')
+  assert.equal(page.__DSH_BOOT__, graph)
+  assert.equal(localStorage.getItem('dsh.sessions.current'), null)
+  localStorage.setItem('dsh.sessions.current', 'aggregate selection')
+  assert.equal(localStorage.records.get('dsh.aggregate.sessions.current'), 'aggregate selection')
+  assert.equal(localStorage.records.get('dsh.sessions.current'), 'native selection')
+  assert.equal(localStorage.getItem('dsh.conversation.dsh-session'), 'native draft')
+  assert.equal(localStorage.getItem('dsh.codex.conversation.codex-session'), 'codex draft')
+
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-client-modules/src/client/entries.ts'))],
+    bundle: true, format: 'esm', write: false,
+  })
+  const { ClientEntries } = await import(`data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`)
+  const manifest = {
+    modules: graph.entries.map(row => ({ ...row, inject: [], external: [] })),
+    plugins: graph.entries.map(({ id }) => ({ id })),
+    release: graph.release,
+  }
+  const routineGraphs = []
+  entries = new ClientEntries({ manifest }, {
+    update(next) { routineGraphs.push(next) }, prune() {},
+  })
+  page.__ModuleLoader__.create()
+  const previous = globalThis.__DSH_NATIVE_CONTROLLER_SCOPES__
+  globalThis.__DSH_NATIVE_CONTROLLER_SCOPES__ = page.__DSH_NATIVE_CONTROLLER_SCOPES__
+  t.after(() => { globalThis.__DSH_NATIVE_CONTROLLER_SCOPES__ = previous })
+  const { withNativeControllers } = await import('../src/client/native-dsh/native-controllers.js')
+
+  const ctx = new Context()
+  await ctx.plugin(Loader)
+  t.after(() => ctx.fiber.dispose())
+  const loader = ctx.loader
+  const owners = []
+  const provider = (service, input) => ({ inject: ['nativeProviderReady'], apply(scope) {
+    owners.push(service)
+    scope.provide(service, { [input]: () => `${service} from official entry` })
+  } })
+  const instances = {
+    [sessionController]: provider('sessions', 'search'),
+    [workspaceController]: provider('workspaces', 'create'),
+    [adapterId]: { apply(scope) {
+      return withNativeControllers(scope, ({ sessions, workspaces }) => {
+        scope.provide('sessions', { search: sessions.search })
+        scope.provide('workspaces', { create: workspaces.create })
+      })
+    } },
+    [others]: { inject: ['sessions', 'workspaces'], apply(scope) {
+      scope.provide('consumer', [scope.sessions.search(), scope.workspaces.create()])
+    } },
+  }
+  loader.internal = { import: async id => instances[id] }
+  const ready = entries.start(loader, manifest)
+  await page.__DSH_NATIVE_CONTROLLER_SCOPES__
+  assert.equal(ctx.get('sessions'), undefined)
+  assert.deepEqual(owners, [])
+  ctx.provide('nativeProviderReady', true)
+  await ready
+  assert.deepEqual(ctx.consumer, ['sessions from official entry', 'workspaces from official entry'])
+  assert.deepEqual(owners.sort(), ['sessions', 'workspaces'])
+
+  const revised = id => ({ ...graph, entries: graph.entries.map(entry => ({ ...entry, rev: entry.id === id ? 'after' : entry.rev })) })
+  await entries.sync(graph)
+  assert.equal(routineGraphs.length, 1)
+  await entries.sync(revised(sessionController))
+  await entries.reload(workspaceController, 'after')
+  await entries.reload(adapterId, 'after')
+  assert.deepEqual(events, ['dsh-codex:client-reload'])
+  assert.equal(page.__DSH_CODEX_WEB_MODE__.reloadRequired, true)
+  assert.equal(routineGraphs.length, 1)
+  assert.deepEqual(owners.sort(), ['sessions', 'workspaces'])
 })
 
 test('共存默认值、统一入口与独占沿用同一组偏好', async () => {

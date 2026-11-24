@@ -61,7 +61,7 @@ function ArchivedRowNavigation({ useWorkspaces, sessionId, open, t }) {
   return archived && <span hidden ref={anchor} />
 }
 
-function preserveArchivedNavigation(navigation, workspaces) {
+function preserveArchivedNavigation(navigation, workspaces, ownsSession) {
   const clearArchived = navigation.clearArchivedCurrent
   if (typeof clearArchived !== 'function') return
   const property = Object.getOwnPropertyDescriptor(navigation, 'clearArchivedCurrent')
@@ -69,7 +69,8 @@ function preserveArchivedNavigation(navigation, workspaces) {
 
   function reconcileArchived() {
     // DSH 每次清单更新都会检查主视图。保留原生归档时关闭会话的行为，允许继续阅读已经归档的会话。
-    const alreadyArchived = previous.includes(this.mainReference?.sessionId)
+    const sessionId = this.mainReference?.sessionId
+    const alreadyArchived = ownsSession(sessionId) && previous.includes(sessionId)
     previous = workspaces.getSnapshot().archivedSessionIds
     return !alreadyArchived && clearArchived.call(this)
   }
@@ -88,13 +89,14 @@ function ArchivedPinIndicator({ useWorkspaces, sessionId, label }) {
 }
 
 /** 归档置顶沿用原生菜单、权限和线程分组写入。 */
-function registerArchivedPinMenu(ctx) {
+function registerArchivedPinMenu(ctx, ownsSession) {
   const t = ctx.locale.bind('workspace')
   const access = (sessionId, action) => ctx.remoteAccess.source('session', sessionId, `workspace/${action}`)
   ctx.effect(() => ctx.contextMenus.register({
     id: 'codex.archived-pin', target: 'session', order: 100,
     observe: ({ sessionId }) => [ctx.workspaces.list, ctx.locale, access(sessionId, 'pinSession'), access(sessionId, 'unpinSession')],
     resolve({ sessionId }) {
+      if (!ownsSession(sessionId)) return []
       const { archivedSessionIds, pinnedSessionIds } = ctx.workspaces.list.getSnapshot()
       if (!archivedSessionIds.includes(sessionId)) return []
       const pinned = pinnedSessionIds.includes(sessionId)
@@ -109,11 +111,11 @@ function registerArchivedPinMenu(ctx) {
   }))
   ctx.slots.inject(trailing, () => ctx.slots.register({
     name: trailing, id: 'codex-archived-pin-indicator', inject: () => ({ label: () => t('row.pinned') }),
-  }, ArchivedPinIndicator))
+  }, props => ownsSession(props.sessionId) ? <ArchivedPinIndicator {...props} /> : null))
 }
 
 /** 原生改名弹窗负责收集标题。归档时用同一个保存动作确认取消归档。 */
-function adaptRenameDialog(ctx) {
+function adaptRenameDialog(ctx, ownsSession) {
   const t = ctx.locale.bind(locale)
   const workspaces = ctx.workspaces.list
   async function renameArchived(sessionId, title) {
@@ -134,7 +136,7 @@ function adaptRenameDialog(ctx) {
     function RenameDialog(props) {
       const request = props.useRenameRequest(value => value)
       const { archivedSessionIds } = useSyncExternalStore(workspaces.subscribe, workspaces.getSnapshot)
-      if (!request || !archivedSessionIds.includes(request.sessionId)) return <Native {...props} />
+      if (!request || !ownsSession(request.sessionId) || !archivedSessionIds.includes(request.sessionId)) return <Native {...props} />
       return <Native {...props} renameSession={renameArchived}
         t={(key, ...args) => key === 'rename' || key === 'rename.session.title' ? t('unarchiveAndRename') : props.t(key, ...args)} />
     }
@@ -191,25 +193,26 @@ function DeleteDialog({ request, deleteSession, close, t }) {
 }
 
 /** 归档行提供原生导航的直接阅读入口。永久删除须在独立于菜单的弹窗内确认。 */
-export function installArchiveView(ctx, deleteSession) {
+export function installArchiveView(ctx, deleteSession, nativeThreadId = id => id) {
+  const ownsSession = id => nativeThreadId(id) !== undefined
   const deleteRequest = createSnapshotStore(null)
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['uiWorkspace', 'workspaces'], scope => {
-    scope.effect(() => preserveArchivedNavigation(scope.uiWorkspace, scope.workspaces.list))
+    scope.effect(() => preserveArchivedNavigation(scope.uiWorkspace, scope.workspaces.list, ownsSession))
     const open = id => scope.uiWorkspace.openSession(id)
     scope.slots.inject(row, () => scope.slots.register({
       name: row, id: 'codex-archived-row-navigation', locale,
       inject: () => ({ open }),
-    }, ArchivedRowNavigation))
+    }, props => ownsSession(props.sessionId) ? <ArchivedRowNavigation {...props} /> : null))
   })
-  ctx.inject(['uiWorkspace', 'workspaces', 'contextMenus', 'remoteAccess'], registerArchivedPinMenu)
-  ctx.inject(['sessions', 'workspaces'], scope => scope.effect(() => adaptRenameDialog(scope)))
+  ctx.inject(['uiWorkspace', 'workspaces', 'contextMenus', 'remoteAccess'], scope => registerArchivedPinMenu(scope, ownsSession))
+  ctx.inject(['sessions', 'workspaces'], scope => scope.effect(() => adaptRenameDialog(scope, ownsSession)))
   ctx.slots.inject(menu, () => ctx.slots.register({
     name: menu, id: 'codex-delete-session', order: 500, locale,
     inject: () => ({ requestDelete: request => deleteRequest.set(request) }),
-  }, DeleteMenuAction))
+  }, props => ownsSession(props.sessionId) ? <DeleteMenuAction {...props} /> : null))
   ctx.slots.inject(overlay, () => ctx.slots.register({
     name: overlay, id: 'codex-delete-session-confirm', locale,
-    inject: () => ({ hooks: { deleteRequest }, deleteSession, close: () => deleteRequest.set(null) }),
+    inject: () => ({ hooks: { deleteRequest }, deleteSession: id => deleteSession(nativeThreadId(id)), close: () => deleteRequest.set(null) }),
   }, DeleteConfirmation))
 }

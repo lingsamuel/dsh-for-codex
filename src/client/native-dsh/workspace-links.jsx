@@ -42,7 +42,7 @@ function DirectoryReveal({ useTabInfo, useStore, setQuery, toggle, page }) {
 }
 
 /** 复用 DSH 的链接解析和工作区目录权限，目录请求交给会话自己的 Files 页。 */
-export function installWorkspaceLinks(ctx) {
+export function installWorkspaceLinks(ctx, ownsSession = () => true) {
   ctx.inject(['sessions', 'sidebarRight', 'sidebarRightTabs', 'remote', 'remote.workspaceFiles'], scope => {
     let pending
     scope.effect(() => () => pending?.abort())
@@ -50,6 +50,7 @@ export function installWorkspaceLinks(ctx) {
     adaptSlot(scope, 'conversation.view', entry => entry.options.id === 'chat', (inject, Native) => ({
       inject(sessionId, ...args) {
         const chat = inject(sessionId, ...args)
+        if (!ownsSession(sessionId)) return chat
         const session = scope.sessions.binding(sessionId)?.session
         return {
           ...chat,

@@ -72,7 +72,11 @@ function VisualizeFence({ code, streaming, sessionId, children, t }) {
 }
 
 /** 在原生聊天的 Markdown 流中绘制 Codex 历史预览。 */
-export function installVisualizePreview(ctx) {
+export function installVisualizePreview(ctx, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
-  ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'codex-visualize-preview', key: visualizeFence, locale }, VisualizeFence))
+  ctx.slots.inject(slot, () => ctx.slots.register({ name: slot, id: 'codex-visualize-preview', key: visualizeFence, locale },
+    props => {
+      const threadId = nativeThreadId(props.sessionId)
+      return threadId === undefined ? props.children : <VisualizeFence {...props} sessionId={threadId} />
+    }))
 }

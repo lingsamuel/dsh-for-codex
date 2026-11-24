@@ -12,7 +12,7 @@ function ThreadReference({ node, raw, interactive, open }) {
 }
 
 /** 历史保留可复制的原生引用，在 DSH 中沿用会话样式和原生导航。 */
-export function installThreadReferences(ctx, catalog, signal) {
+export function installThreadReferences(ctx, catalog, signal, displaySessionId) {
   ctx.inject(['uiConversation', 'uiWorkspace', 'contextMenus'], scope => {
     scope.uiConversation.userText.register({
       id, order: 20,
@@ -25,7 +25,7 @@ export function installThreadReferences(ctx, catalog, signal) {
       name: slot, key: id, priority: 100,
       inject: () => ({
         open(threadId) {
-          void openCodexThread(catalog, scope.uiWorkspace, threadId, signal)
+          void openCodexThread(catalog, scope.uiWorkspace, threadId, signal, displaySessionId)
             .catch(error => { if (!signal.aborted) scope.contextMenus.notify(error.message, false) })
         },
       }),

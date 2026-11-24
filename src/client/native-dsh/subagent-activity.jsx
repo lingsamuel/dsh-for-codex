@@ -65,7 +65,7 @@ function SubagentActivity({ node, open, t }) {
 }
 
 /** 使用 DSH 聊天的节点注册和子会话导航处理原生 Codex 活动。 */
-export function installSubagentActivity(ctx, catalog) {
+export function installSubagentActivity(ctx, catalog, displaySessionId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['uiConversation'], scope => scope.uiConversation.events.register(codexSubagentActivity))
   ctx.inject(['uiWorkspace'], scope => {
@@ -75,7 +75,8 @@ export function installSubagentActivity(ctx, catalog) {
         async open(threadId, signal) {
           const target = await catalog.resolveSubagent(threadId, signal)
           if (!target || signal.aborted) return false
-          scope.uiWorkspace.openSession(target)
+          scope.uiWorkspace.openSession(typeof target === 'string' ? displaySessionId(target)
+            : { ...target, parentSessionId: displaySessionId(target.parentSessionId), childSessionId: displaySessionId(target.childSessionId) })
           return true
         },
       }),

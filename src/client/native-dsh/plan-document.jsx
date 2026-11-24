@@ -81,7 +81,7 @@ function PlanTabTitle({ useResource, useTabInfo }) {
 }
 
 /** 计划正文保留原生消息锚点。侧栏按原生条目身份复用当前会话的分页读取。 */
-export function installPlanDocuments(ctx) {
+export function installPlanDocuments(ctx, ownsSession = () => true) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
   ctx.inject(['sessions', 'resources', 'sidebarRight', 'sidebarRightTabs'], scope => {
@@ -109,7 +109,7 @@ export function installPlanDocuments(ctx) {
       scope.slots.register({ name: 'sidebar.right.pane.tab.title', key: protocol, locale }, PlanTabTitle))
     adaptSlot(scope, 'conversation.chat.node', entry => entry.options.key === 'assistant-step', (inject, Native) => ({
       inject(sessionId, ...args) {
-        return { ...inject(sessionId, ...args), planSession: scope.sessions.binding(sessionId)?.session }
+        return { ...inject(sessionId, ...args), planSession: ownsSession(sessionId) ? scope.sessions.binding(sessionId)?.session : undefined }
       },
       component({ planSession, ...props }) {
         const { node, groupPart, sessionId } = props

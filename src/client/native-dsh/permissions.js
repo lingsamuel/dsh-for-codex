@@ -4,6 +4,8 @@ import { createElement } from 'react'
 import { readPage, writePermissionAction } from '../api.js'
 import { remoteFailure, sessionReadScope } from './catalog.js'
 import { adaptSlot } from './slot-adapter.js'
+import { codexDisplaySessionId, codexNativeSessionId } from './codex-session-id.js'
+import { replaceMethod } from './replace-method.js'
 import { codexSettingsItem } from './codex-settings.jsx'
 import { permissionOptionValue } from '../../shared/permissions.js'
 
@@ -103,7 +105,8 @@ function PermissionError({ usePermissionError, dismiss }) {
 }
 
 /** 复用 DSH 的权限控件和风险确认，目录与会话权限都以 Codex 的回答为准。 */
-export function installPermissions(ctx, catalog, signal) {
+export function installPermissions(ctx, catalog, signal, aggregate = false) {
+  const threadIdOf = aggregate ? codexNativeSessionId : id => id
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
   const directory = createSnapshotStore({ value: null })
@@ -151,14 +154,12 @@ export function installPermissions(ctx, catalog, signal) {
     } catch (error) { defaultError(error) }
   }
 
-  ctx.inject(['connection', 'remote.permissionPresets', 'sessions'], scope => scope.effect(() => {
-    const remote = scope.get('remote.permissionPresets')
-    const original = Object.getOwnPropertyDescriptor(remote, 'catalog')
-    async function readCatalog() {
+  const dependencies = aggregate ? ['connection', 'sessions'] : ['connection', 'remote.permissionPresets', 'sessions']
+  ctx.inject(dependencies, scope => scope.effect(() => {
+    const restoreCatalog = !aggregate && replaceMethod(scope.get('remote.permissionPresets'), 'catalog', async () => {
       try { return { ok: true, value: nativeCatalog(await readPage('permissions', {}, signal), t) } }
       catch (error) { return { ok: false, error: remoteFailure(error.message) } }
-    }
-    Object.defineProperty(remote, 'catalog', { configurable: true, enumerable: true, value: readCatalog })
+    })
     let threadId
     let previousQuery
     let controller
@@ -166,7 +167,9 @@ export function installPermissions(ctx, catalog, signal) {
     function refreshCurrent(force = false) {
       const selected = catalog.getSnapshot().selected
       const id = selected?.id
-      const query = id && sessionReadScope(scope.sessions, id, selected)
+      const displayId = aggregate && id ? codexDisplaySessionId(id) : id
+      const readScope = displayId && sessionReadScope(scope.sessions, displayId, selected)
+      const query = readScope?.threadId ? { threadId: id } : readScope
       if (!initial && threadId === id && previousQuery?.cwd === query?.cwd
         && previousQuery?.threadId === query?.threadId && !force) return
       initial = false
@@ -177,7 +180,7 @@ export function installPermissions(ctx, catalog, signal) {
       if (!query) return
       controller = new AbortController()
       const requestSignal = AbortSignal.any([signal, controller.signal])
-      const session = query.threadId && scope.sessions.binding(id)?.session
+      const session = query.threadId && scope.sessions.binding(displayId)?.session
       const before = session?.projections.faceOf('permissions').getSnapshot()
       void readPage('permissions', query, requestSignal).then(snapshot => {
         if (requestSignal.aborted) return
@@ -201,41 +204,12 @@ export function installPermissions(ctx, catalog, signal) {
       stopSessions?.()
       stopGeneration()
       controller?.abort()
-      if (Object.getOwnPropertyDescriptor(remote, 'catalog')?.value !== readCatalog) return
-      if (original) Object.defineProperty(remote, 'catalog', original)
-      else Reflect.deleteProperty(remote, 'catalog')
+      if (restoreCatalog) restoreCatalog()
     }
   }))
 
-  ctx.inject(['sessions'], scope => adaptSlot(scope, 'conversation.input.permission', entry => entry.locale === 'permission.access', (inject, Native) => ({
-    inject: (sessionId, ...args) => {
-      const props = inject(sessionId, ...args)
-      const permissionDraft = scope.sessions.binding(sessionId)?.session.permissionDraft ?? emptyDraft
-      return { ...props, hooks: { ...props.hooks, permissionCatalog: directory, permissionDraft }, async select(value) {
-        const session = scope.sessions.binding(sessionId)?.session
-        const target = directory.getSnapshot().value?.options.find(option => option.value === value)
-        const state = session?.getSnapshot()
-        if (!state || !target || !canSelect(state)) return false
-        if (state.localDraft === true || state.archived) {
-          session.permissionDraft.set(target.id)
-          return true
-        }
-        const stored = session.permissionDraft.getSnapshot()
-        const before = session.projections.faceOf('permissions').getSnapshot()
-        try {
-          const { permission } = await writePermissionAction({ action: 'select', threadId: sessionId, profileId: target.id }, signal)
-          session.permissionDraft.clear(stored)
-          if (scope.sessions.binding(sessionId)?.session === session && session.projections.faceOf('permissions').getSnapshot() === before) {
-            session.publishPermission(permission)
-          }
-          return true
-        } catch (error) {
-          if (!signal.aborted) errorStore.set({ id: ++errorId, message: error.message })
-          return false
-        }
-      } }
-    },
-    component: function PermissionSelect(props) {
+  ctx.inject(['sessions'], scope => adaptSlot(scope, 'conversation.input.permission', entry => entry.locale === 'permission.access', (inject, Native) => {
+    function CodexPermissionSelect(props) {
       const projection = props.useProjection('permissions')
       const draft = props.usePermissionDraft(value => value)
       const editable = props.useSession(canSelect)
@@ -264,10 +238,46 @@ export function installPermissions(ctx, catalog, signal) {
           title: details(turn, t, t('currentTurn', { mode: permissionLabel(turn, t) })),
         }, t('steerScope')),
       )
-    },
-  })))
+    }
+    const component = aggregate ? function HarnessPermissionSelect({ codexPermissionPicker, ...props }) {
+      return createElement(codexPermissionPicker ? CodexPermissionSelect : Native, props)
+    } : CodexPermissionSelect
+    return {
+      component,
+      inject: (sessionId, ...args) => {
+        const props = inject(sessionId, ...args)
+        const threadId = threadIdOf(sessionId)
+        if (threadId === undefined) return props
+        const permissionDraft = scope.sessions.binding(sessionId)?.session.permissionDraft ?? emptyDraft
+        return { ...props, ...(aggregate && { codexPermissionPicker: true }),
+          hooks: { ...props.hooks, permissionCatalog: directory, permissionDraft }, async select(value) {
+          const session = scope.sessions.binding(sessionId)?.session
+          const target = directory.getSnapshot().value?.options.find(option => option.value === value)
+          const state = session?.getSnapshot()
+          if (!state || !target || !canSelect(state)) return false
+          if (state.localDraft === true || state.archived) {
+            session.permissionDraft.set(target.id)
+            return true
+          }
+          const stored = session.permissionDraft.getSnapshot()
+          const before = session.projections.faceOf('permissions').getSnapshot()
+          try {
+            const { permission } = await writePermissionAction({ action: 'select', threadId, profileId: target.id }, signal)
+            session.permissionDraft.clear(stored)
+            if (scope.sessions.binding(sessionId)?.session === session && session.projections.faceOf('permissions').getSnapshot() === before) {
+              session.publishPermission(permission)
+            }
+            return true
+          } catch (error) {
+            if (!signal.aborted) errorStore.set({ id: ++errorId, message: error.message })
+            return false
+          }
+        } }
+      },
+    }
+  }))
 
-  // 移动原生权限行时，跟随原注册的生命周期并保留 DSH 的权限确认交互。
+  // 共用原生权限确认交互，混排同时保留 DSH 的 General 设置。
   adaptSlot(ctx, 'settings.general.item', entry => entry.options.id === 'permission', (inject, Native) => {
     const dispose = ctx.slots.inject(codexSettingsItem, () => ctx.slots.register({
       name: codexSettingsItem, id: 'permission', order: -20, locale: 'settings.permission',
@@ -282,6 +292,6 @@ export function installPermissions(ctx, catalog, signal) {
         return props.t(key, ...args)
       } })
     }))
-    return { inject: () => ({}), component: () => null, dispose }
+    return aggregate ? { inject, component: Native, dispose } : { inject: () => ({}), component: () => null, dispose }
   })
 }

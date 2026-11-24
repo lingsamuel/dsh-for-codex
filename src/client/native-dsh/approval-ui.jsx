@@ -201,7 +201,7 @@ function ApprovalUtilities({ useProjection, renderFactorySlot, nativeLabels, t }
 }
 
 /** 输入栏优先显示问答，其次为审批和 MCP 请求。标题栏始终可打开等待中的请求。 */
-export function installCodexApprovals(ctx) {
+export function installCodexApprovals(ctx, ownsSession = () => true) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const nativeLabels = adaptNativeChoiceLabels(ctx)
   ctx.inject(['uiSession'], scope => {
@@ -209,7 +209,7 @@ export function installCodexApprovals(ctx) {
     const installed = new WeakSet()
     scope.uiSession.provide({
       resolve(binding) {
-        if (!installed.has(binding)) {
+        if (ownsSession(binding.sessionId) && !installed.has(binding)) {
           installed.add(binding)
           binding.ctx.effect(() => {
             const approvals = binding.session.projections.faceOf('codexApprovals')

@@ -34,9 +34,9 @@ function editArchivedAnswer(event) {
   field.click()
 }
 
-function QuestionReopen({ sessionId, useProjection, reveal, t }) {
+function QuestionReopen({ sessionId, useProjection, reveal, visible, t }) {
   const callId = useProjection('userQuestions', questions => questions?.active[0]?.callId)
-  if (!callId) return null
+  if (!visible || !callId) return null
   return <Button size="sm" variant="toolbar" aria-label={t('open')} title={t('open')}
     icon={<IconQuestionOutlineRegular size={16} />} onClick={() => reveal(sessionId, callId)} />
 }
@@ -65,7 +65,7 @@ function SecretQuestionComposer({ Native, questions, ...props }) {
 }
 
 /** 挂载 DSH 问答面板使用的应答能力。实时答复使用原请求，异步答复沿用 Codex 用户输入。 */
-export function installCodexQuestions(ctx) {
+export function installCodexQuestions(ctx, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const translate = ctx.locale.bind(locale)
   const receipt = createSnapshotStore(null)
@@ -74,8 +74,11 @@ export function installCodexQuestions(ctx) {
     scope.effect(() => {
       const remote = scope.get(remoteKey)
       const original = Object.getOwnPropertyDescriptor(remote, 'answer')
-      async function answer(threadId, callId, submitted) {
-        const session = scope.sessions.binding(threadId)?.session
+      const nativeAnswer = remote.answer
+      async function answer(sessionId, callId, submitted) {
+        const threadId = nativeThreadId(sessionId)
+        if (threadId === undefined) return nativeAnswer.call(remote, sessionId, callId, submitted)
+        const session = scope.sessions.binding(sessionId)?.session
         const request = questionRequest(session, callId)
         if (!request) return { ok: true, value: false }
         const { turnId, itemId, questions } = request
@@ -157,8 +160,12 @@ export function installCodexQuestions(ctx) {
             <Native {...props} matched={matched} t={translateQuestion} />
           </div>
         }
-        entry.component = CodexQuestionComposer
-        restore = () => { if (entry.component === CodexQuestionComposer) entry.component = Native }
+        function QuestionComposer(props) {
+          return nativeThreadId(props.matched.sessionId) === undefined
+            ? <Native {...props} /> : <CodexQuestionComposer {...props} />
+        }
+        entry.component = QuestionComposer
+        restore = () => { if (entry.component === QuestionComposer) entry.component = Native }
       }
       const unsubscribe = scope.on('slots/changed', name => { if (name === composer) sync() })
       sync()
@@ -172,7 +179,8 @@ export function installCodexQuestions(ctx) {
   }, QuestionReceipt))
   ctx.inject(['userQuestionPanels'], scope => {
     scope.slots.inject(utilities, () => scope.slots.register({ name: utilities, id: 'codex-open-question', locale,
-      inject: () => ({ reveal: (sessionId, callId) => scope.userQuestionPanels.reveal(sessionId, callId) }),
+      inject: sessionId => ({ visible: nativeThreadId(sessionId) !== undefined,
+        reveal: (sessionId, callId) => scope.userQuestionPanels.reveal(sessionId, callId) }),
     }, QuestionReopen))
   })
 }

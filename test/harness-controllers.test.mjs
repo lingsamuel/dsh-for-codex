@@ -1,0 +1,300 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createHarnessControllers, harnessPresetId, harnessSessionId } from '../src/client/native-dsh/harness-controllers.js'
+
+function observable(initial) {
+  let value = initial
+  const listeners = new Set()
+  return {
+    getSnapshot: () => value,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    set(next) {
+      value = next
+      for (const listener of listeners) listener()
+    },
+  }
+}
+
+function source(id, phase = 'ready') {
+  const calls = []
+  const scope = Symbol(id)
+  const bindings = new Map()
+  const retained = new Map()
+  const workspace = { workspaceId: `${id}-project`, path: '/project', title: id, sessionIds: ['same', 'blank'] }
+  const child = { parentSessionId: 'same', childSessionId: 'child', mode: 'continuable' }
+  const summary = (sessionId, fields) => ({ id: sessionId, cwd: '/project', title: '同名会话', displayTitle: '同名会话',
+    running: false, retainedBy: {}, blank: false, updatedAt: 700, ...fields })
+  const list = observable({ phase, ids: ['same', 'blank'], byId: {
+    same: summary('same'), blank: summary('blank', { blank: true }), child: summary('child', { parentId: 'same' }),
+  }, projectionsBySession: { same: { values: { subagentCatalog: [{ id: 'child', label: '子会话' }] }, state: 'ready', error: null } } })
+  const workspaceList = observable({ phase, items: [workspace], archivedSessionIds: [], pinnedSessionIds: [], error: null, state: 'idle' })
+
+  function retainInfo(sessionId) {
+    if (!retained.has(sessionId)) retained.set(sessionId, observable({ referenceCount: 0 }))
+    return retained.get(sessionId)
+  }
+
+  const sessions = {
+    list,
+    binding: sessionId => bindings.get(sessionId),
+    scope: sessionId => bindings.get(sessionId)?.ctx,
+    scopeOf: ctx => ctx[scope],
+    sessionOf(ctx) {
+      const binding = bindings.get(ctx[scope])
+      return binding?.ctx === ctx ? binding.session : undefined
+    },
+    retainInfo,
+    subagentAddress: sessionId => sessionId === 'child' ? child : undefined,
+    refreshProjections: async sessionId => { calls.push(['refreshProjections', sessionId]) },
+    searchResultLimit: 2,
+    async search(query, signal) {
+      calls.push(['search', query, signal])
+      if (list.getSnapshot().phase === 'pending') throw new Error('来源断开')
+      return { ok: true, value: { items: [{ sessionId: 'same', snippet: id }], hasMore: false } }
+    },
+    retain(target, options) {
+      options.signal?.throwIfAborted()
+      calls.push(['retain', target, options])
+      const sessionId = typeof target === 'string' ? target : target.childSessionId
+      if (!(sessionId in list.getSnapshot().byId)) throw new Error('找不到原生会话')
+      const info = retainInfo(sessionId)
+      if (!bindings.has(sessionId)) {
+        const state = observable({ sessionId, running: false, subagent: sessionId === 'child' ? { address: child } : null })
+        const eventSource = observable({ revision: 0, entries: [{ event: { seq: 1, data: { text: id } } }] })
+        const session = { sessionId, ...state,
+          beginSubmission() { return { requestId: `${this.sessionId}-request`, abandon() {} } },
+          async prompt(content, mode, signal, requestId) {
+            signal?.throwIfAborted()
+            calls.push(['prompt', this.sessionId, content, mode, signal, requestId])
+            return { ok: true, value: { accepted: true } }
+          },
+        }
+        bindings.set(sessionId, { sessionId, session, eventSource, ctx: { [scope]: sessionId } })
+      }
+      const binding = bindings.get(sessionId)
+      info.set({ referenceCount: info.getSnapshot().referenceCount + 1 })
+      const release = () => {
+        const referenceCount = info.getSnapshot().referenceCount - 1
+        info.set({ referenceCount })
+        if (!referenceCount) bindings.delete(sessionId)
+      }
+      return { sessionId, binding, ready: Promise.resolve(binding), release, [Symbol.dispose]: release }
+    },
+    async create(options) {
+      calls.push(['create', options])
+      if (options.sessionId != null) assert.equal(options.sessionId, 'blank')
+      return options.sessionId ?? 'new'
+    },
+    async fork({ onCreated, ...options }) {
+      calls.push(['fork', options])
+      onCreated?.('fork')
+      return 'fork'
+    },
+  }
+  const setMembership = (key, sessionId, add) => {
+    const current = workspaceList.getSnapshot()
+    const ids = new Set(current[key])
+    if (add) ids.add(sessionId)
+    else ids.delete(sessionId)
+    workspaceList.set({ ...current, [key]: [...ids] })
+  }
+  const workspaces = {
+    list: workspaceList,
+    async initializeDefault(signal) { calls.push(['initializeDefault', signal]); return workspace },
+    async create(input) { calls.push(['createWorkspace', input]); return workspace },
+    async rename(workspaceId, name) { calls.push(['rename', workspaceId, name]); return { ...workspace, title: name } },
+    async delete(workspaceId) { calls.push(['delete', workspaceId]) },
+    async insertBefore(workspaceId, before) { calls.push(['insertBefore', workspaceId, before]) },
+    async insertSessionBefore(workspaceId, sessionId, before) {
+      calls.push(['insertSessionBefore', workspaceId, sessionId, before]); return workspace
+    },
+    async archiveSession(sessionId, options) {
+      calls.push(['archive', sessionId, options]); setMembership('archivedSessionIds', sessionId, true)
+    },
+    async unarchiveSession(sessionId) { setMembership('archivedSessionIds', sessionId, false) },
+    async pinSession(sessionId) { setMembership('pinnedSessionIds', sessionId, true) },
+    async unpinSession(sessionId) { setMembership('pinnedSessionIds', sessionId, false) },
+  }
+  return { id, sessions, workspaces, calls, workspace }
+}
+
+test('失效子会话只清理同一个待恢复的导航地址', async () => {
+  const { clearUnavailableChildSelection } = await import('../src/client/native-dsh/harness-selection.js')
+  const saved = { sessionId: 'codex:child', subagentAddress: { parentSessionId: 'codex:parent', childSessionId: 'codex:child' } }
+  const selection = observable(saved)
+  clearUnavailableChildSelection(undefined, selection, saved)
+  assert.deepEqual(selection.getSnapshot(), { sessionId: 'codex:child' })
+  selection.set({ sessionId: 'dsh-current' })
+  clearUnavailableChildSelection(undefined, selection, saved)
+  assert.deepEqual(selection.getSnapshot(), { sessionId: 'dsh-current' })
+})
+
+test('聚合在控制器已经可用时单独等待保存的外部会话恢复', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex', 'pending')
+  const restore = observable(false)
+  const { sessions, workspaces } = createHarnessControllers([dsh, codex], restore)
+  let changed = 0
+  const unsubscribe = sessions.list.subscribe(() => changed++)
+  assert.equal(workspaces.list.getSnapshot().phase, 'ready')
+  assert.equal(sessions.list.getSnapshot().phase, 'pending')
+  await sessions.using('same', { source: 'mainView' }, ({ binding }) => {
+    assert.equal(binding.sessionId, 'same')
+  })
+  restore.set(true)
+  assert.equal(changed, 1)
+  assert.equal(sessions.list.getSnapshot().phase, 'ready')
+  unsubscribe()
+})
+
+test('原始 ID 相同的会话独立列出、绑定、提交和归档', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex')
+  const aggregate = createHarnessControllers([dsh, codex])
+  const { sessions, workspaces } = aggregate
+  const external = harnessSessionId('codex', 'same')
+  assert.equal(external, 'codex:same')
+  assert.deepEqual(aggregate.sessionIdentity('same'), { sourceId: 'dsh', nativeId: 'same' })
+  assert.deepEqual(aggregate.sessionIdentity(external), { sourceId: 'codex', nativeId: 'same' })
+  assert.deepEqual(sessions.list.getSnapshot().ids, ['same', 'blank', 'codex:same', 'codex:blank'])
+  assert.deepEqual(workspaces.list.getSnapshot().items.map(({ workspaceId, sessionIds }) => ({ workspaceId, sessionIds })),
+    [{ workspaceId: 'dsh-project', sessionIds: ['same', 'blank', 'codex:same', 'codex:blank'] }])
+
+  const controller = new AbortController()
+  const options = { source: 'mainView', facets: { conversation: true }, signal: controller.signal }
+  const native = sessions.retain('same', options)
+  await sessions.using(external, options, async ref => {
+    assert.strictEqual(ref.binding, await ref.ready)
+    assert.strictEqual(ref.binding, sessions.binding(external))
+    assert.strictEqual(ref.binding.ctx, sessions.scope(external))
+    assert.strictEqual(ref.binding.session, sessions.sessionOf(ref.binding.ctx))
+    assert.equal(sessions.scopeOf(ref.binding.ctx), external)
+    assert.equal(ref.binding.session.sessionId, external)
+    assert.equal(ref.binding.session.getSnapshot().sessionId, external)
+    assert.strictEqual(ref.binding.session.getSnapshot(), ref.binding.session.getSnapshot())
+    assert.strictEqual(native.binding, dsh.sessions.binding('same'))
+    assert.notStrictEqual(ref.binding, native.binding)
+    assert.equal(ref.binding.eventSource.getSnapshot().entries[0].event.data.text, 'codex')
+    assert.equal(native.binding.eventSource.getSnapshot().entries[0].event.data.text, 'dsh')
+
+    const content = [{ type: 'text', text: '原生身份' }]
+    for (const { binding } of [native, ref]) {
+      const { requestId } = binding.session.beginSubmission()
+      assert.equal((await binding.session.prompt(content, 'queue', controller.signal, requestId)).ok, true)
+    }
+    for (const owner of [dsh, codex]) {
+      assert.deepEqual(owner.calls, [['retain', 'same', options], ['prompt', 'same', content, 'queue', controller.signal, 'same-request']])
+    }
+  })
+  assert.equal(sessions.binding(external), undefined)
+  native.release()
+  await workspaces.archiveSession(external, { stopActivity: true })
+  assert.deepEqual(workspaces.list.getSnapshot().archivedSessionIds, [external])
+  assert.deepEqual(codex.workspaces.list.getSnapshot().archivedSessionIds, ['same'])
+  assert.deepEqual(dsh.workspaces.list.getSnapshot().archivedSessionIds, [])
+  await workspaces.pinSession('same')
+  assert.deepEqual(workspaces.list.getSnapshot().pinnedSessionIds, ['same'])
+  await workspaces.unpinSession('same')
+  await workspaces.unarchiveSession(external)
+  assert.deepEqual(workspaces.list.getSnapshot().pinnedSessionIds, [])
+  assert.deepEqual(workspaces.list.getSnapshot().archivedSessionIds, [])
+})
+
+test('外部来源掉线与重连保留 DSH 可用性及独立快照生命周期', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex', 'pending')
+  const { sessions, workspaces } = createHarnessControllers([dsh, codex])
+  const sessionSnapshot = sessions.list.getSnapshot()
+  const workspaceSnapshot = workspaces.list.getSnapshot()
+  assert.equal(sessionSnapshot.phase, 'ready')
+  assert.equal(workspaceSnapshot.phase, 'ready')
+  const active = sessions.retain('same', { source: 'mainView' })
+  let listChanges = 0
+  let workspaceChanges = 0
+  const releaseList = sessions.list.subscribe(() => listChanges++)
+  const releaseWorkspaces = workspaces.list.subscribe(() => workspaceChanges++)
+  const controller = new AbortController()
+  assert.deepEqual(await sessions.search('查找', controller.signal), { ok: true, value: {
+    items: [{ sessionId: 'same', snippet: 'dsh' }], hasMore: false,
+  } })
+
+  const staleExternal = codex.sessions.list.getSnapshot()
+  codex.sessions.list.set({ ...staleExternal, phase: 'ready' })
+  assert.equal(listChanges, 1)
+  assert.equal(workspaceChanges, 0)
+  assert.strictEqual(workspaces.list.getSnapshot(), workspaceSnapshot)
+  assert.strictEqual(sessions.binding('same'), active.binding)
+  const firstExternal = sessions.retain('codex:same', { source: 'mainView' })
+  const old = firstExternal.binding
+  firstExternal.release()
+  const nextExternal = sessions.retain('codex:same', { source: 'mainView' })
+  assert.notStrictEqual(nextExternal.binding, old)
+  assert.equal(sessions.sessionOf(old.ctx), undefined)
+  assert.strictEqual(await nextExternal.ready, nextExternal.binding)
+  nextExternal.release()
+  assert.deepEqual((await sessions.search('查找', controller.signal)).value.items.map(item => item.sessionId), ['same', 'codex:same'])
+  controller.abort()
+  await assert.rejects(sessions.search('查找', controller.signal), { name: 'AbortError' })
+  assert.throws(() => sessions.retain('codex:same', { source: 'mainView', signal: controller.signal }), { name: 'AbortError' })
+  releaseList()
+  releaseWorkspaces()
+  active.release()
+})
+
+test('显式来源只能复用自己的草稿，项目路由保留原生工作区身份', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex')
+  const grok = source('grok')
+  grok.workspaces.list.set({ ...grok.workspaces.list.getSnapshot(), items: [{ ...grok.workspace, path: '/Project' }] })
+  const grokList = grok.sessions.list.getSnapshot()
+  grok.sessions.list.set({ ...grokList, byId: Object.fromEntries(Object.entries(grokList.byId)
+    .map(([id, row]) => [id, { ...row, cwd: '/Project' }])) })
+  const { sessions, workspaces, workspaceIdentity } = createHarnessControllers([dsh, codex, grok])
+  assert.equal(harnessPresetId('codex'), 'harness:codex')
+  assert.equal(sessions.list.getSnapshot().byId['codex:blank'].projectionValues.agentPreset, 'harness:codex')
+  assert.deepEqual(workspaces.list.getSnapshot().items.map(item => item.workspaceId), ['dsh-project', 'grok:grok-project'])
+  assert.deepEqual(workspaceIdentity('dsh-project'), { sourceId: 'dsh', nativeId: 'dsh-project' })
+  assert.equal(await sessions.create({ workspaceId: 'dsh-project', sessionId: 'blank', agentPreset: harnessPresetId('codex') }), 'codex:blank')
+  assert.deepEqual(codex.calls, [['create', { workspaceId: 'codex-project', sessionId: 'blank' }]])
+  assert.equal(await sessions.create({ workspaceId: 'dsh-project', sessionId: 'codex:blank', agentPreset: 'native-preset' }), 'blank')
+  assert.deepEqual(dsh.calls, [['create', { workspaceId: 'dsh-project', sessionId: 'blank', agentPreset: 'native-preset' }]])
+  await workspaces.rename('dsh-project', '新名称')
+  assert.deepEqual(dsh.calls.at(-1), ['rename', 'dsh-project', '新名称'])
+  await workspaces.insertSessionBefore('dsh-project', 'codex:same', 'same')
+  assert.deepEqual(codex.calls.at(-1), ['insertSessionBefore', 'codex-project', 'same', undefined])
+  const renamed = await workspaces.rename('grok:grok-project', 'Grok 项目')
+  assert.deepEqual(grok.calls, [['rename', 'grok-project', 'Grok 项目']])
+  assert.equal(renamed.workspaceId, 'grok:grok-project')
+  assert.equal(await sessions.create({ workspaceId: 'grok:grok-project' }), 'grok:blank')
+  assert.deepEqual(grok.calls.at(-1), ['create', { workspaceId: 'grok-project', sessionId: 'blank' }])
+  assert.equal(await sessions.create({ workspaceId: 'dsh-project', agentPreset: harnessPresetId('grok') }), 'grok:new')
+  assert.deepEqual(grok.calls.at(-1), ['create', { cwd: '/project' }])
+  assert.equal(await sessions.create({ workspaceId: 'grok:pending-project' }), 'grok:new')
+  assert.deepEqual(grok.calls.at(-1), ['create', { workspaceId: 'pending-project' }])
+})
+
+test('外部子会话的地址和分叉结果使用同一展示身份', async () => {
+  const native = source('dsh')
+  const codex = source('codex')
+  const { sessions } = createHarnessControllers([native, codex])
+  const child = { parentSessionId: 'codex:same', childSessionId: 'codex:child', mode: 'continuable' }
+  const list = sessions.list.getSnapshot()
+  assert.equal(list.byId['codex:child'].parentId, 'codex:same')
+  assert.equal(list.projectionsBySession['codex:same'].values.subagentCatalog[0].id, 'codex:child')
+  assert.deepEqual(sessions.subagentAddress('codex:child'), child)
+  const retained = sessions.retain(child, { source: 'mainView' })
+  assert.deepEqual(retained.binding.session.getSnapshot().subagent.address, child)
+  assert.deepEqual(codex.calls.at(-1)[1], { parentSessionId: 'same', childSessionId: 'child', mode: 'continuable' })
+  assert.throws(() => sessions.retain({ ...child, parentSessionId: 'same' }, { source: 'mainView' }))
+  retained.release()
+
+  await sessions.refreshProjections('codex:child')
+  const created = []
+  const fork = await sessions.fork({ sessionId: 'codex:same', atSeq: 7, allowMigration: false, onCreated: id => created.push(id) })
+  assert.deepEqual(created, ['codex:fork'])
+  assert.equal(fork, 'codex:fork')
+  assert.deepEqual(codex.calls.slice(-2), [['refreshProjections', 'child'], ['fork', { sessionId: 'same', atSeq: 7, allowMigration: false }]])
+})

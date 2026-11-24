@@ -89,10 +89,10 @@ function composerUnavailable(state) {
 
 function ContinueQueue({ useSession, useProjection, startQueue, t }) {
   const archived = useSession(state => state.archived)
-  const ready = useSession(state => !composerUnavailable(state) && ['idle', 'notLoaded'].includes(state.live.status?.type))
+  const ready = useSession(state => !composerUnavailable(state) && ['idle', 'notLoaded'].includes(state.live?.status?.type))
   const queued = useProjection('inbox', inbox => Boolean(inbox?.['next-turn']?.length))
   const [starting, setStarting] = useState(false)
-  if (!ready || !queued) return null
+  if (!startQueue || !ready || !queued) return null
   return <Button size="sm" variant="outline" disabled={starting} onClick={async () => {
     setStarting(true)
     try {
@@ -134,7 +134,7 @@ function adaptSubagentNotice(scope, translate) {
 }
 
 /** 原生编辑器负责发送手势和草稿。停止后，可在原生队列下方手动继续。 */
-export function installComposer(ctx, catalog) {
+export function installComposer(ctx, catalog, ownsSession = () => true) {
   ctx.effect(() => ctx.locale.register(locale, copy))
   ctx.effect(() => {
     // 发送时先隐藏文本。把草稿和选区留给原生编辑器，失败时可原样继续编辑。
@@ -151,7 +151,7 @@ export function installComposer(ctx, catalog) {
     const installed = new WeakSet()
     scope.uiSession.provide({
       resolve(binding) {
-        if (!installed.has(binding)) {
+        if (ownsSession(binding.sessionId) && !installed.has(binding)) {
           installed.add(binding)
           binding.ctx.effect(() => {
             const { sessionId, session } = binding
@@ -180,7 +180,7 @@ export function installComposer(ctx, catalog) {
     scope.effect(() => adaptSubagentNotice(scope, t))
     scope.slots.inject(dock, () => scope.slots.register({
       name: dock, id: 'codex-continue-queue', order: 50, locale,
-      inject: sessionId => ({ startQueue: scope.sessions.binding(sessionId)?.session.startQueue }),
+      inject: sessionId => ({ startQueue: ownsSession(sessionId) ? scope.sessions.binding(sessionId)?.session.startQueue : undefined }),
     }, ContinueQueue))
   })
 
@@ -215,7 +215,7 @@ export function installComposer(ctx, catalog) {
     const rebindDraftFiles = conversation.rebindDraftFiles
     // 工作区切换也要沿用内嵌图片路径，避免原生输入栏尝试向 DSH 暂存 Codex 草稿。
     const rebindImages = function (sessionId, ids, uploadImages) {
-      return rebindDraftFiles.call(this, sessionId, ids, sessions.binding(sessionId) ? false : uploadImages)
+      return rebindDraftFiles.call(this, sessionId, ids, ownsSession(sessionId) && sessions.binding(sessionId) ? false : uploadImages)
     }
     conversation.rebindDraftFiles = rebindImages
     let native
@@ -231,7 +231,7 @@ export function installComposer(ctx, catalog) {
       if (!inject || !Component) return
       const injectComposer = (sessionId, ...args) => {
         const props = inject(sessionId, ...args)
-        if (sessionId === undefined) return props
+        if (sessionId === undefined || !ownsSession(sessionId)) return props
         const binding = sessions.binding(sessionId)
         return { ...props, goalDraft: binding?.session.goalDraft, openWorktree: binding?.session.openWorktree, addFiles(files, directories) {
           if (!sessions.binding(sessionId)) return t('fileInputUnavailable')
@@ -244,6 +244,9 @@ export function installComposer(ctx, catalog) {
         } }
       }
       function Composer(props) {
+        return ownsSession(props.sessionId) ? <CodexComposer {...props} /> : <Component {...props} />
+      }
+      function CodexComposer(props) {
         const status = useSyncExternalStore(catalog.subscribe, () => props.sessionId === undefined ? catalog.getSnapshot() : undefined)
         const accessory = status?.error ? <p role="alert">{status.error}</p> : props.accessory
         return <ComposerBar {...props} accessory={accessory} Native={Component} commandsLabel={t('commands')} unarchiveLabel={t('unarchiveAndSend')}

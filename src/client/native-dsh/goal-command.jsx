@@ -67,7 +67,7 @@ export function GoalReplacement({ useSession, session, t }) {
   </Modal>
 }
 
-function GoalProgress({ Native, goalSession, useSession, commandT, ...props }) {
+function GoalProgress({ Native, goalSession, threadId, useSession, commandT, ...props }) {
   const session = goalSession
   const archived = useSession(state => state.archived)
   const readonly = useSession(commandUnavailable)
@@ -79,7 +79,7 @@ function GoalProgress({ Native, goalSession, useSession, commandT, ...props }) {
   async function change(action, objective) {
     if (session.getSnapshot().goalRevision !== revision) return { ok: false, error: remoteFailure('目标已变化，请重新操作。') }
     try {
-      const result = await writeCommandAction({ threadId: session.sessionId, action, objective,
+      const result = await writeCommandAction({ threadId, action, objective,
         expectedGoal: { objective: goal.objective, createdAt: goal.createdAt } })
       session.publishGoal(result.goal, revision)
       if (action === 'goal-resume' && result.goal?.status !== 'active') {
@@ -109,7 +109,7 @@ function GoalCompletion({ completion, t }) {
 }
 
 /** 复用 ui-goal 注册的原生 GoalDock。状态和写操作直接来自当前 Codex 会话。 */
-export function installGoalBar(ctx, t) {
+export function installGoalBar(ctx, t, nativeThreadId = id => id) {
   adaptSlot(ctx, 'conversation.chat.node', entry => entry.options.key === 'turn-tail', (inject, Native) => ({
     inject,
     component({ node, renderSlot, ...props }) {
@@ -124,15 +124,19 @@ export function installGoalBar(ctx, t) {
       return <Native {...props} node={node} renderSlot={renderWithCompletion} />
     },
   }))
-  ctx.inject(['sessions'], scope => adaptSlot(scope, 'conversation.input.dock', entry => entry.options.id === 'goal', (_, Native) => ({
-    inject(sessionId) {
-      const { session } = scope.sessions.binding(sessionId)
+  ctx.inject(['sessions'], scope => adaptSlot(scope, 'conversation.input.dock', entry => entry.options.id === 'goal', (inject, Native) => ({
+    inject(sessionId, ...args) {
+      const threadId = nativeThreadId(sessionId)
+      const session = threadId === undefined ? undefined : scope.sessions.binding(sessionId)?.session
+      if (!session) return inject(sessionId, ...args) ?? {}
       const goalActivation = observe(session.projections.faceOf('goal'), projection => {
         const goal = projection?.goal
         return goal?.phase === 'active' ? { id: goal.id, revision: goal.revision, activation: 'armed' } : {}
       })
-      return { goalSession: session, hooks: { goalActivation } }
+      return { goalSession: session, threadId, hooks: { goalActivation } }
     },
-    component: props => <GoalProgress {...props} Native={Native} commandT={t} />,
+    component: ({ goalSession, threadId, ...props }) => goalSession
+      ? <GoalProgress {...props} {...{ goalSession, threadId }} Native={Native} commandT={t} />
+      : <Native {...props} />,
   })))
 }

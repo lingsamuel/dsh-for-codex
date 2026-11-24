@@ -1,5 +1,6 @@
 import { IconWarningOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { describeLiveStatus, installUnreadStatus, publishPendingStatus } from './live-status.js'
+import { codexNativeSessionId } from './codex-session-id.js'
 
 const header = 'conversation.session.header.utilities'
 const dock = 'conversation.input.dock'
@@ -49,8 +50,9 @@ const styles = `
   }
 `
 
-function SessionLiveStatus({ useSession, t }) {
-  const live = useSession(state => state.live)
+function SessionLiveStatus({ useSession, t, visible }) {
+  const live = useSession(state => visible ? state.live : undefined)
+  if (!visible) return null
   const { mode, activity } = describeLiveStatus(live)
   const labels = []
   if (mode) labels.push(t(`mode.${mode}`))
@@ -58,8 +60,8 @@ function SessionLiveStatus({ useSession, t }) {
   return labels.length ? <span role="status">{labels.join(' · ')}</span> : null
 }
 
-function ReconnectNotice({ useSession, t }) {
-  const reconnecting = useSession(state => state.live?.reconnecting)
+function ReconnectNotice({ useSession, t, visible }) {
+  const reconnecting = useSession(state => visible && state.live?.reconnecting)
   if (!reconnecting) return null
   return <div className="codex-sync-notice-wrap">
     <div className="codex-sync-notice" role="status">
@@ -70,11 +72,12 @@ function ReconnectNotice({ useSession, t }) {
 }
 
 /** 沿用 DSH 的侧栏状态和输入区插槽，重连提示随当前会话显示。 */
-export function installLiveStatus(ctx, catalog) {
+export function installLiveStatus(ctx, catalog, aggregate = false) {
+  const inject = sessionId => ({ visible: !aggregate || codexNativeSessionId(sessionId) !== undefined })
   ctx.inject(['uiSession', 'uiSession.sessionStatus'], scope => {
-    scope.effect(() => installUnreadStatus(scope.uiSession.sessionStatus, catalog))
+    scope.effect(() => installUnreadStatus(scope.uiSession.sessionStatus, catalog, aggregate))
     const publish = scope.uiSession.registerPendingInteraction(() => 0)
-    scope.effect(() => publishPendingStatus(catalog, publish))
+    scope.effect(() => publishPendingStatus(catalog, publish, aggregate))
   })
   ctx.effect(() => ctx.locale.register(locale, dictionaries))
   ctx.effect(() => {
@@ -84,11 +87,11 @@ export function installLiveStatus(ctx, catalog) {
     return () => style.remove()
   })
   ctx.slots.inject(header, () => ctx.slots.register(
-    { name: header, id: 'codex-live-status', order: 10, locale },
+    { name: header, id: 'codex-live-status', order: 10, locale, inject },
     SessionLiveStatus,
   ))
   ctx.slots.inject(dock, () => ctx.slots.register(
-    { name: dock, id: 'codex-reconnect-notice', order: -100, locale },
+    { name: dock, id: 'codex-reconnect-notice', order: -100, locale, inject },
     ReconnectNotice,
   ))
 }

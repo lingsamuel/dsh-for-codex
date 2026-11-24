@@ -20,7 +20,7 @@ function visibleEnd(node) {
     && rect.right > 0 && rect.left < window.innerWidth
 }
 
-function AcknowledgeVisible({ sessionId, useSession, useCodexHistory, writeReadState }) {
+function AcknowledgeVisible({ threadId: sessionId, useSession, useCodexHistory, writeReadState }) {
   const reading = useSession(state => state.reading)
   const visit = useCodexHistory(state => state.selected?.id === sessionId ? state.readVisit : 0)
   const manualVisit = useCodexHistory(state => state.manualUnreadVisit)
@@ -80,7 +80,7 @@ function AcknowledgeVisible({ sessionId, useSession, useCodexHistory, writeReadS
   return <span ref={position} hidden />
 }
 
-function MarkUnread({ sessionId, useCodexHistory, useMenuOpenState, writeReadState, t }) {
+function MarkUnread({ threadId: sessionId, useCodexHistory, useMenuOpenState, writeReadState, t }) {
   const receipt = useCodexHistory(state => state.readStates[sessionId])
   const [, setOpen] = useMenuOpenState()
   const [busy, setBusy] = useState(false)
@@ -107,9 +107,17 @@ function MarkUnread({ sessionId, useCodexHistory, useMenuOpenState, writeReadSta
 }
 
 /** 回执只在原生消息可见后确认，手动标未读使用原生会话菜单。 */
-export function installReadReceipts(ctx, catalog) {
+export function installReadReceipts(ctx, catalog, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const inject = () => ({ writeReadState: catalog.writeReadState })
-  ctx.slots.inject(header, () => ctx.slots.register({ name: header, id: 'codex-visible-receipt', inject }, AcknowledgeVisible))
-  ctx.slots.inject(menu, () => ctx.slots.register({ name: menu, id: 'codex-mark-unread', order: 425, locale, inject }, MarkUnread))
+  ctx.slots.inject(header, () => ctx.slots.register({ name: header, id: 'codex-visible-receipt', inject },
+    props => {
+      const threadId = nativeThreadId(props.sessionId)
+      return threadId === undefined ? null : <AcknowledgeVisible {...props} threadId={threadId} />
+    }))
+  ctx.slots.inject(menu, () => ctx.slots.register({ name: menu, id: 'codex-mark-unread', order: 425, locale, inject },
+    props => {
+      const threadId = nativeThreadId(props.sessionId)
+      return threadId === undefined ? null : <MarkUnread {...props} threadId={threadId} />
+    }))
 }
