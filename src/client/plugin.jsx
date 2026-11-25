@@ -2,6 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { createCodexAdapter } from './codex-adapter.js'
 import { createAcpAdapter } from './native-acp/adapter.js'
 import { installAcpControls } from './native-acp/controls.jsx'
+import { installAcpSettings } from './native-acp/settings.jsx'
 import { installStartupPage, provideSessionSource } from './native-dsh/session-source.jsx'
 import { createHarnessControllers } from './native-dsh/harness-controllers.js'
 import { withNativeControllers } from './native-dsh/native-controllers.js'
@@ -14,13 +15,17 @@ export const inject = ['slots', 'locale']
 
 function installAggregatePage(ctx, signal, mode, native) {
   if (signal.aborted) return
-  const codex = createCodexAdapter(ctx, signal, false, true)
-  const agents = (mode.acpAgents ?? []).map(agent => createAcpAdapter(ctx, signal, agent, native.workspaces))
-  const sources = [{ ...native, id: 'dsh', name: 'DSH' }, { ...codex, id: 'codex', name: 'Codex' }, ...agents]
+  const codex = createCodexAdapter(ctx, signal, mode.standalone === true, true)
+  const base = native?.workspaces ?? codex.workspaces
+  const agents = (mode.acpAgents ?? []).map(agent => createAcpAdapter(ctx, signal, agent, base))
+  // 停用后的来源只保留正在处理的会话，刷新仍能找回待审批或可取消的轮次。
+  for (const agent of mode.drainingAcpAgents ?? []) agents.push({ ...createAcpAdapter(ctx, signal, agent, base), retiring: true })
+  const sources = [{ ...codex, id: 'codex', name: 'Codex' }, ...agents]
+  if (native) sources.unshift({ ...native, id: 'dsh', name: 'DSH' })
   const selected = readAggregateSelection()
   const displayId = selected?.subagentAddress?.childSessionId ?? selected?.sessionId
   const restore = displayId ? createSnapshotStore(false) : undefined
-  const combined = createHarnessControllers(sources, restore)
+  const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex')
   const { sourceId, nativeId } = combined.sessionIdentity(displayId)
   const selectedSource = sources.find(source => source.id === sourceId)
   if (!selectedSource.loadSession) restore?.set(true)
@@ -57,15 +62,23 @@ export async function apply(ctx) {
     if (response.ok) mode = await response.json()
   }
   if (controller.signal.aborted) return
-  if (mode) {
+  const standalone = !mode || mode.standalone === true
+  const aggregate = globalThis.__DSH_CODEX_WEB_MODE__?.mode === 'aggregate'
+  const refreshesSourceDirectory = aggregate || standalone && new URL(location.href).searchParams.get('mode') !== 'codex'
+  installAcpSettings(ctx, controller.signal, refreshesSourceDirectory ? mode?.acpAgents ?? [] : undefined)
+  if (mode && !standalone) {
     installWebMode(ctx, mode)
-    if (globalThis.__DSH_CODEX_WEB_MODE__?.mode === 'aggregate') {
+    if (aggregate) {
       await withNativeControllers(ctx, native => installAggregatePage(ctx, controller.signal, mode, native))
       return
     }
     if (globalThis.__DSH_CODEX_WEB_MODE__?.mode !== 'codex') return
   }
-  const source = createCodexAdapter(ctx, controller.signal, !mode)
+  if (aggregate) {
+    installAggregatePage(ctx, controller.signal, mode)
+    return
+  }
+  const source = createCodexAdapter(ctx, controller.signal, standalone)
   provideSessionSource(ctx, source)
   source.start()
   installStartupPage(ctx, source.startupReady)

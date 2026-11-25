@@ -63,5 +63,5 @@ export function openAcpTransport(subprocess, config, ownerSignal, update, permis
     connection.close(failure)
     throw failure
   }).finally(() => clearTimeout(timeout))
-  return { agent: connection.agent, signal: connection.signal, ready }
+  return { agent: connection.agent, signal: connection.signal, ready, close: reason => connection.close(reason) }
 }

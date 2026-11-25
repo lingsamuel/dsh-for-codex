@@ -5,7 +5,7 @@ import { codexNativeSessionId } from './codex-session-id.js'
 
 /** 将 DSH 原生 @ 菜单接到 Codex 的文件和会话候选。 */
 export function installFileReferences(ctx, catalog, aggregate = false) {
-  if (!aggregate) ctx.inject(['inputTriggers'], scope => scope.effect(() => {
+  if (!aggregate || globalThis.__DSH_CODEX_WEB_MODE__?.standalone) ctx.inject(['inputTriggers'], scope => scope.effect(() => {
     const triggers = scope.inputTriggers
     const serialize = triggers.serializeReference
     async function serializeReference(source, ref, signal) {

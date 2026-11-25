@@ -3,7 +3,7 @@ import { ICON_SYMBOLS, IconWorkspaceTreeOutlineRegular } from '@deepseek-ai/dsh-
 import { workspaceProjectId } from '../workspaces.js'
 import { renderArchiveSearch } from './archive-search.js'
 import { renderArchiveOrder } from './archive-order.js'
-import { codexNativeSessionId } from './codex-session-id.js'
+import { codexDisplaySessionId, codexNativeWorkspaceId } from './codex-session-id.js'
 
 const sidebar = 'sidebar.workspaces'
 const locale = 'codex.workspace'
@@ -29,7 +29,8 @@ function installProjectIcons(ctx, aggregate) {
     // 原生行把文件夹写在首个图标位。使用 DSH 的独立 SVG 图稿，让蒙版继承原生颜色和悬停行为。
     const icon = ICON_SYMBOLS['dsw-icon-workspace-tree-outline-regular']
     const style = document.createElement('style')
-    const slot = `[data-row-key^="workspace:${aggregate ? 'codex:' : ''}project:"] > span:first-child`
+    const prefix = aggregate ? codexDisplaySessionId('project:') : 'project:'
+    const slot = `[data-row-key^="workspace:${prefix}"] > span:first-child`
     style.textContent = `${slot} > svg { display: none; }
       ${slot}::before { content: ''; width: 16px; height: 16px; background: currentColor;
         mask: url("data:image/svg+xml,${encodeURIComponent(icon)}") center / contain no-repeat; }`
@@ -71,7 +72,7 @@ function installDirectoryPromotion(ctx, catalog, t, nativeWorkspaceId) {
 
 /** 只有 Codex 已登记的项目可以持久化改名、移除与顺序。 */
 export function installProjectWorkspaces(ctx, catalog, aggregate = false) {
-  const nativeWorkspaceId = aggregate ? codexNativeSessionId : id => id
+  const nativeWorkspaceId = aggregate ? codexNativeWorkspaceId : id => id
   ctx.effect(() => ctx.locale.register(locale, labels))
   const translate = ctx.locale.bind(locale)
   installDirectoryPromotion(ctx, catalog, translate, nativeWorkspaceId)
@@ -89,7 +90,7 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false) {
     return () => { if (access.source === projectAccess) access.source = source }
   }))
 
-  if (!aggregate) ctx.effect(() => {
+  if (!aggregate || globalThis.__DSH_CODEX_WEB_MODE__?.standalone) ctx.effect(() => {
     let current
     let restore
     function sync() {

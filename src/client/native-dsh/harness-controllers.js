@@ -1,4 +1,4 @@
-import { codexFileScopePrefix } from '../../shared/dual-web-entry.js'
+import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 
 const nativeSource = 'dsh'
 
@@ -7,8 +7,8 @@ function sourcePrefix(sourceId) {
 }
 
 /** 只有外部来源需要展示前缀，后端调用仍使用来源自己的 ID。 */
-export function harnessSessionId(sourceId, nativeId) {
-  return sourceId === nativeSource ? nativeId : sourcePrefix(sourceId) + nativeId
+export function harnessSessionId(sourceId, nativeId, baseId = nativeSource) {
+  return sourceId === baseId ? nativeId : sourcePrefix(sourceId) + nativeId
 }
 
 /** 复用原生新建会话的 preset 选择通道，来源选择不写入后端。 */
@@ -54,9 +54,9 @@ function projectList(snapshot, sourceId, sessionId) {
   return { ids: snapshot.ids.map(sessionId), byId, projectionsBySession }
 }
 
-function projectWorkspace(workspace, sessionId) {
+function projectWorkspace(workspace, sessionId, showWorkspaceId = sessionId) {
   if (workspace?.workspaceId === undefined) return workspace
-  const workspaceId = sessionId(workspace.workspaceId)
+  const workspaceId = showWorkspaceId(workspace.workspaceId)
   return workspaceId === workspace.workspaceId ? workspace : { ...workspace, workspaceId, sessionIds: workspace.sessionIds.map(sessionId) }
 }
 
@@ -79,11 +79,11 @@ function projectSession(session, sessionId) {
   })
 }
 
-function projectBindings(sourceId) {
-  const sessionId = id => harnessSessionId(sourceId, id)
+function projectBindings(sourceId, baseId) {
+  const sessionId = id => harnessSessionId(sourceId, id, baseId)
   const known = new WeakMap()
   return binding => {
-    if (!binding || sourceId === nativeSource) return binding
+    if (!binding || sourceId === baseId) return binding
     if (!known.has(binding)) known.set(binding, {
       ...binding, sessionId: sessionId(binding.sessionId), session: projectSession(binding.session, sessionId),
     })
@@ -92,24 +92,36 @@ function projectBindings(sourceId) {
 }
 
 /** 给 DSH 界面提供一个目录和导航契约，引用和写操作由各来源自己持有。 */
-export function createHarnessControllers(sources, restore) {
+export function createHarnessControllers(sources, restore, baseId = nativeSource) {
   const owners = new Map(sources.map(source => [source.id, { ...source,
-    sessionId: id => harnessSessionId(source.id, id),
-    projectBinding: projectBindings(source.id),
+    sessionId: id => harnessSessionId(source.id, id, baseId),
+    workspaceId: id => baseId === 'codex' && source.id !== baseId
+      ? standaloneExternalWorkspacePrefix + harnessSessionId(source.id, id, baseId) : harnessSessionId(source.id, id, baseId),
+    projectBinding: projectBindings(source.id, baseId),
   }]))
-  const native = owners.get(nativeSource)
-  const external = [...owners.values()].filter(source => source.id !== nativeSource)
+  const native = owners.get(baseId)
+  const external = [...owners.values()].filter(source => source.id !== baseId)
   const all = [native, ...external]
   const presets = new Map(all.map(source => [harnessPresetId(source.id), source]))
 
   function sessionIdentity(id) {
     const source = typeof id === 'string' && external.find(source => id.startsWith(sourcePrefix(source.id)))
     return source ? { sourceId: source.id, nativeId: id.slice(sourcePrefix(source.id).length) }
-      : { sourceId: nativeSource, nativeId: id }
+      : { sourceId: baseId, nativeId: id }
   }
 
-  function own(id) {
-    const { sourceId, nativeId } = sessionIdentity(id)
+  function workspaceIdentity(id) {
+    if (baseId !== 'codex') return sessionIdentity(id)
+    // 极简版的原生工作区使用 project: 和 directory:。ACP 可能沿用同名来源 ID。
+    if (typeof id === 'string' && id.startsWith(standaloneExternalWorkspacePrefix)) {
+      const source = sessionIdentity(id.slice(standaloneExternalWorkspacePrefix.length))
+      if (source.sourceId !== baseId) return source
+    }
+    return { sourceId: baseId, nativeId: id }
+  }
+
+  function own(id, identity = sessionIdentity) {
+    const { sourceId, nativeId } = identity(id)
     return [owners.get(sourceId), nativeId]
   }
 
@@ -123,11 +135,14 @@ export function createHarnessControllers(sources, restore) {
 
   const sessionStores = all.map(source => source.sessions.list)
   if (restore) sessionStores.push(restore)
+  // 极简入口的 Codex 连接可独立离线，已有的 ACP 会话仍可使用原生导航。
+  const phaseOf = (base, others) => baseId === 'codex' && others.some(snapshot => snapshot.phase === 'ready')
+    ? 'ready' : base.phase
   const sessionList = combineSnapshots(sessionStores, ([dsh, ...other]) => {
     const ready = restore ? other.pop() : true
     const projected = other.map((snapshot, index) => projectList(snapshot, external[index].id, external[index].sessionId))
     const snapshots = [dsh, ...projected]
-    return { ...dsh, phase: ready ? dsh.phase : 'pending', ids: snapshots.flatMap(snapshot => snapshot.ids),
+    return { ...dsh, phase: ready ? phaseOf(dsh, other) : 'pending', ids: snapshots.flatMap(snapshot => snapshot.ids),
       byId: Object.assign({}, ...snapshots.map(snapshot => snapshot.byId)),
       projectionsBySession: Object.assign({}, ...snapshots.map(snapshot => snapshot.projectionsBySession)),
     }
@@ -140,11 +155,11 @@ export function createHarnessControllers(sources, restore) {
     const archivedSessionIds = [...dsh.archivedSessionIds]
     const pinnedSessionIds = [...dsh.pinnedSessionIds]
     for (const [index, snapshot] of other.entries()) {
-      const { sessionId } = external[index]
+      const { sessionId, workspaceId } = external[index]
       archivedSessionIds.push(...snapshot.archivedSessionIds.map(sessionId))
       pinnedSessionIds.push(...snapshot.pinnedSessionIds.map(sessionId))
       for (const row of snapshot.items) {
-        const workspace = projectWorkspace(row, sessionId)
+        const workspace = projectWorkspace(row, sessionId, workspaceId)
         const displayId = nativePaths.get(row.path)
         if (displayId === undefined) externalItems.push(workspace)
         else {
@@ -153,12 +168,12 @@ export function createHarnessControllers(sources, restore) {
         }
       }
     }
-    return { ...dsh, items: [...nativeItems.values(), ...externalItems], archivedSessionIds, pinnedSessionIds }
+    return { ...dsh, phase: phaseOf(dsh, other), items: [...nativeItems.values(), ...externalItems], archivedSessionIds, pinnedSessionIds }
   })
 
   function workspaceFor(source, id, namedSession) {
     if (id === undefined) return undefined
-    const [owner, nativeId] = own(id)
+    const [owner, nativeId] = own(id, workspaceIdentity)
     const row = owner.workspaces.list.getSnapshot().items.find(item => item.workspaceId === nativeId)
     if (source === owner) return row
     const candidates = source.workspaces.list.getSnapshot().items.filter(item => item.path === row?.path)
@@ -251,7 +266,7 @@ export function createHarnessControllers(sources, restore) {
     },
     async create({ workspaceId, cwd, sessionId, agentPreset } = {}) {
       const [namedOwner, namedId] = sessionId === undefined ? [] : own(sessionId)
-      const [workspaceOwner, rawWorkspaceId] = workspaceId === undefined ? [] : own(workspaceId)
+      const [workspaceOwner, rawWorkspaceId] = workspaceId === undefined ? [] : own(workspaceId, workspaceIdentity)
       const sourceChoice = presets.get(agentPreset)
       const source = sourceChoice ?? (agentPreset === undefined ? workspaceOwner ?? namedOwner ?? native : native)
       const workspace = workspaceFor(source, workspaceId, namedOwner === source ? namedId : undefined)
@@ -304,16 +319,16 @@ export function createHarnessControllers(sources, restore) {
     initializeDefault: signal => native.workspaces.initializeDefault(signal),
     create: input => native.workspaces.create(input),
     async rename(workspaceId, name) {
-      const [source, raw] = own(workspaceId)
-      return projectWorkspace(await source.workspaces.rename(raw, name), source.sessionId)
+      const [source, raw] = own(workspaceId, workspaceIdentity)
+      return projectWorkspace(await source.workspaces.rename(raw, name), source.sessionId, source.workspaceId)
     },
     delete(workspaceId) {
-      const [source, raw] = own(workspaceId)
+      const [source, raw] = own(workspaceId, workspaceIdentity)
       return source.workspaces.delete(raw)
     },
     insertBefore(workspaceId, beforeWorkspaceId) {
-      const [source, raw] = own(workspaceId)
-      const [beforeOwner, before] = beforeWorkspaceId === undefined ? [] : own(beforeWorkspaceId)
+      const [source, raw] = own(workspaceId, workspaceIdentity)
+      const [beforeOwner, before] = beforeWorkspaceId === undefined ? [] : own(beforeWorkspaceId, workspaceIdentity)
       return source.workspaces.insertBefore(raw, beforeOwner === source ? before : undefined)
     },
     async insertSessionBefore(workspaceId, sessionId, beforeSessionId) {
@@ -322,7 +337,7 @@ export function createHarnessControllers(sources, restore) {
       const [beforeOwner, before] = beforeSessionId === undefined ? [] : own(beforeSessionId)
       if (!workspace || !source.workspaces.insertSessionBefore) return undefined
       const anchor = beforeOwner === source && workspace.sessionIds.includes(before) ? before : undefined
-      return projectWorkspace(await source.workspaces.insertSessionBefore(workspace.workspaceId, raw, anchor), source.sessionId)
+      return projectWorkspace(await source.workspaces.insertSessionBefore(workspace.workspaceId, raw, anchor), source.sessionId, source.workspaceId)
     },
     archiveSession: (id, options) => mutateSession(id, 'archiveSession', options),
     unarchiveSession: id => mutateSession(id, 'unarchiveSession'),
@@ -330,5 +345,5 @@ export function createHarnessControllers(sources, restore) {
     unpinSession: id => mutateSession(id, 'unpinSession'),
   }
 
-  return { sessions, workspaces, sessionIdentity, workspaceIdentity: sessionIdentity }
+  return { sessions, workspaces, sessionIdentity, workspaceIdentity }
 }

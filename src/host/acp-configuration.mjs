@@ -8,18 +8,19 @@ export function readAcpAgents(configured, warn) {
   }
   const ids = new Set(['dsh', 'codex'])
   return configured.flatMap((agent, index) => {
-    const { id, name, command, args = [], env = {} } = agent ?? {}
+    const { id, name, command, args = [], env = {}, enabled } = agent ?? {}
     if (typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
       || typeof name !== 'string' || !name.trim()
       || typeof command !== 'string' || !command.trim()
       || !Array.isArray(args) || args.some(value => typeof value !== 'string')
       || !env || typeof env !== 'object' || Array.isArray(env)
-      || Object.values(env).some(value => typeof value !== 'string')) {
+      || Object.values(env).some(value => typeof value !== 'string')
+      || (enabled !== undefined && typeof enabled !== 'boolean')) {
       warn(`acpAgents 第 ${index + 1} 项无效，请检查来源 ID、名称和启动配置。`)
       return []
     }
     ids.add(id)
-    return [{ id, name, command, args, env }]
+    return [{ id, name, command, args, env, ...(enabled !== undefined && { enabled }) }]
   })
 }
 

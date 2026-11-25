@@ -53,8 +53,8 @@
 
 | 插件包 | DSH 加载的 YAML | 加载后会发生什么 |
 | --- | --- | --- |
-| `dsh-for-codex-<版本>.tgz` | `./profile/web-mode.yml` | DSH 加载 `dsh-for-codex` 并传入 `sharedWeb: true`。插件复用已有的 Web 服务器和网页组件，在同一地址提供 DSH 和 Codex 两种模式。 |
-| `dsh-for-codex-min-<版本>.tgz` | `./profile/cordis.patch.yml` | DSH 启动极简 Web 服务，加载 Codex 所需的网页组件和官方插件管理。会话与执行由 Codex 提供。 |
+| `dsh-for-codex-<版本>.tgz` | `./profile/web-mode.yml` | DSH 加载 `dsh-for-codex` 并传入 `sharedWeb: true`。插件复用已有的 Web 服务器和网页组件，在同一地址提供 DSH、Codex 和聚合入口。 |
+| `dsh-for-codex-min-<版本>.tgz` | `./profile/cordis.patch.yml` | DSH 启动极简 Web 服务，加载 Codex 所需的网页组件和官方插件管理。支持 Codex 和已配置的 ACP Agent。 |
 
 早期构建采用旧命名。安装旧包时，按包内 `package/package.json` 的 `dsh.bundle.patch` 字段核对上表中的 YAML。
 
@@ -66,24 +66,7 @@
 
 启用共存后，可在插件的「Web 模式」设置中打开聚合页面，或访问 `?mode=aggregate`。原生 DSH 和 Codex 会话出现在同一个侧栏，使用来源标签区分。同一工作区内可直接切换已有会话。点击侧栏的「新建会话」后选择 DSH 或 Codex，随后使用原生编辑器发送消息。页面刷新会恢复选中的会话和相应草稿。
 
-#### 在聚合页接入 ACP Agent
-
-在当前共存 Profile 的 `cordis.patch.yml` 中，给已有的 `dsh-for-codex` 条目添加 `acpAgents`。下面以 Grok 为例。若 `grok` 不在 DSH Host 的 `PATH` 中，使用可执行文件的绝对路径。
-
-```yaml
-- id: dsh-for-codex
-  config:
-    sharedWeb: true
-    acpAgents:
-      - id: grok
-        name: Grok
-        command: grok
-        args: [--no-auto-update, agent, --no-leader, stdio]
-```
-
-`id` 用于区分会话来源，支持字母、数字、下划线和短横线，请为每个 Agent 使用不同的 ID。`name` 在侧栏和新建菜单中显示。可选的 `env` 为启动进程补充环境变量。命令、参数和环境由 Host 读取。
-
-先在 DSH Host 运行用户的环境中完成 Grok 登录，再重启 DSH 实例并打开聚合页。点击「新建会话」选择 Grok，或直接打开侧栏已有的 Grok 会话。ACP 网页编辑器支持文本输入。消息流、工具进度和审批使用会话自己的原生数据，模型或模式选项按 Agent 声明显示。已有会话的列出、历史重放和续聊能力取决于 Agent。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp) · [ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
+#### 共存模式与切换
 
 - 默认允许共存。侧栏「启用 Codex 模式」立即切换当前标签页，并更新随后打开且省略 `mode` 的页面默认值。其他标签页保留各自入口。
 - 关闭「允许标签页使用不同模式」后，当前实例按已保存的默认值统一进入一个模式，侧栏开关可切换整个实例。
@@ -93,9 +76,25 @@
 - 「变更请求与工作树」的 Forge 面板仅在原生 DSH 标签页按插件设置加载。Codex 标签页使用自身的工作树选择与切换入口。
 - Codex 标签页使用自己的自动化任务入口。使用 `$` 选择 Codex 技能，使用 `/ps` 或会话面板查看 Codex 后台进程。
 
+### 在设置中接入 ACP Agent
+
+在普通版或极简版的「设置 → ACP Agents」选择「Add Agent」。以 Grok 为例，在 DSH Host 运行用户的环境中完成 Grok 登录，然后填写以下字段。
+
+| 字段 | 示例 |
+| --- | --- |
+| Display name | `Grok` |
+| Launch command | `grok` |
+| Launch arguments | `["--no-auto-update","agent","--no-leader","stdio"]` |
+
+启动参数使用 JSON 字符串数组。若命令不在 Host 的 `PATH` 中，请填写绝对路径。可选的环境变量由 Host 在启动 Agent 时传入。已保存的值在网页中遮蔽。
+
+添加后按网页提示刷新。共存实例打开聚合页，极简实例打开默认页面，再从「新建会话」选择 Agent，或在侧栏打开已有会话。发送文本、查看工具进度、回应审批和取消均在会话内完成。已有会话的列出、历史重放、续聊和会话选项取决于 Agent 支持的 ACP 能力。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp) · [ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
+
+修改、启用和停用在设置页自动应用。停用或移除会从新建菜单移除该来源，正在运行的会话仍可完成当前轮次。已有的 `acpAgents` 启动配置会作为初始值。首次通过设置页修改后，以该 Profile 保存的列表为准。
+
 ### 单独启动极简 DSH Web 服务
 
-极简网页专用于 Codex 会话，提供 DSH 的插件管理和热更新、快捷键设置、选中文本引用、消息凭据遮罩及远程设备配对。「插件 → 添加插件」管理当前 DSH Profile，「设置 → Codex 插件」管理 Codex 插件。设备配对使用当前实例的访问地址和监听设置。
+极简网页默认显示 Codex 和已启用的 ACP 来源。显式访问 `?mode=codex` 可打开 Codex 专用页面。极简网页提供 DSH 的插件管理和热更新、快捷键设置、选中文本引用、消息凭据遮罩及远程设备配对。「插件 → 添加插件」管理当前 DSH Profile，「设置 → Codex 插件」管理 Codex 插件。设备配对使用当前实例的访问地址和监听设置。
 
 需要 DSH 0.2.3-alpha.2、pnpm 和 Node.js 24.22.3 或更新的 24.x，或 Node.js 26.13.1 及以上版本。运行时依赖已登录的 Codex 和本机共享 App Server，插件使用 App Server 0.171.0 验证。若共享服务尚未启动，可运行 `codex app-server daemon start`。
 
@@ -119,6 +118,6 @@ npm ci
 npm start -- --no-open
 ```
 
-需要独立运行目录时，可传入 `--fresh-profile`，退出后会清理该目录。
+本地试用 ACP 时，可用 `npm start -- --fresh-profile --no-open --host 127.0.0.1 --port 33237` 启动临时 Profile，端口可换成其他空闲端口。退出后启动器会清理临时 Profile；需隔离执行后端时，也为测试实例单独指定 Codex socket 和 ACP Agent 的数据目录。
 
 插件默认用 `codex app-server daemon version` 查找共享服务。可通过 `DSH_CODEX_SOCKET` 指定 socket，通过 `DSH_CODEX_BIN` 指定 Codex 可执行文件。源码启动脚本可通过 `DSH_CODEX_DSH_BIN` 指定 DSH 可执行文件。

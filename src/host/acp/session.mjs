@@ -35,9 +35,15 @@ export class AcpSession {
   #receipts = new Map()
   #permissions = new Map()
   #listeners = new Set()
+  #onTurnEnded
 
-  constructor(info) {
+  constructor(info, onTurnEnded) {
     this.info = acpSessionInfo(info)
+    this.#onTurnEnded = onTurnEnded
+  }
+
+  get running() {
+    return this.#running !== undefined
   }
 
   get snapshot() {
@@ -106,6 +112,7 @@ export class AcpSession {
     const configRevision = this.#configRevision
     try {
       const capabilities = await transport.ready
+      transport.signal.throwIfAborted()
       const { sessionId, cwd } = this.info
       const input = { sessionId, cwd, mcpServers: [] }
       let response
@@ -155,11 +162,11 @@ export class AcpSession {
     this.#publish()
   }
 
-  disconnect(error) {
+  disconnect(error, retired = false) {
     const failure = publicAcpError(error)
-    if (this.#canReopen && failure.status !== 403) this.recoveryGeneration++
+    if (retired || (this.#canReopen && failure.status !== 403)) this.recoveryGeneration++
     const withoutResume = !this.#canReopen && (this.#status === 'idle' || this.#status === 'running')
-    this.#unavailable(withoutResume ? '此 ACP Agent 无法从新连接打开已有会话。' : failure.message)
+    this.#unavailable(withoutResume && !retired ? '此 ACP Agent 无法从新连接打开已有会话。' : failure.message)
   }
 
   receipt(requestId, content) {
@@ -189,6 +196,7 @@ export class AcpSession {
       this.#status = 'idle'
       this.cancelPermissions(false)
       this.#publish()
+      this.#onTurnEnded()
     }
     void transport.agent.request(methods.agent.session.prompt, { sessionId, prompt: content }).then(
       result => done({ stopReason: result.stopReason }),

@@ -22,11 +22,12 @@ function HarnessMenu({ children, sources, start }) {
 /** 沿用 DSH 的新建按钮、原生菜单和工作区导航，将来源作为创建请求的一部分。 */
 export function installHarnessPicker(ctx, sources, sessionIdentity) {
   const names = new Map(sources.map(({ id, name }) => [id, name]))
+  const choices = sources.filter(source => !source.retiring)
   ctx.inject(['uiWorkspace'], scope => {
     scope.slots.inject(newSession, () => scope.slots.register({
       name: newSession,
       id: 'harness-session-source',
-      inject: () => ({ sources, start: id => scope.uiWorkspace.startSession(undefined, { agentPreset: harnessPresetId(id) }) }),
+      inject: () => ({ sources: choices, start: id => scope.uiWorkspace.startSession(undefined, { agentPreset: harnessPresetId(id) }) }),
     }, HarnessMenu))
   })
   ctx.slots.inject(rowSource, () => ctx.slots.register({

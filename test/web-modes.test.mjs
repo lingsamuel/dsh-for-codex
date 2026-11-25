@@ -239,6 +239,30 @@ test('混排入口使用原生启动图，隔离官方服务并从实际 Cordis 
   assert.deepEqual(owners.sort(), ['sessions', 'workspaces'])
 })
 
+test('极简启动在下一次导航使用当前 ACP 目录并支持显式 Codex 页面', async () => {
+  const { installStandaloneAcpEntry } = await import('../src/host/dual-web-entry.mjs')
+  let add
+  let agents = []
+  let draining
+  installStandaloneAcpEntry({ inject(_, apply) {
+    apply({ on(name, listener) { assert.equal(name, 'webserver/index-inject'); add = listener } })
+  } }, () => ({ acpAgents: agents, ...(draining && { drainingAcpAgents: draining }) }))
+  function open(search) {
+    const table = []
+    add(table)
+    const page = createContext({ location: { search }, URLSearchParams })
+    for (const entry of table) runInContext(entry.text, page)
+    return JSON.parse(JSON.stringify(page.__DSH_CODEX_WEB_MODE__))
+  }
+  assert.deepEqual(open(''), { standalone: true, mode: 'codex', acpAgents: [] })
+  agents = [{ id: 'grok', name: 'Grok' }]
+  assert.deepEqual(open(''), { standalone: true, mode: 'aggregate', acpAgents: agents })
+  assert.equal(open('?mode=codex').mode, 'codex')
+  draining = agents
+  agents = []
+  assert.deepEqual(open(''), { standalone: true, mode: 'aggregate', acpAgents: [], drainingAcpAgents: draining })
+})
+
 test('共存默认值、统一入口与独占沿用同一组偏好', async () => {
   const { createWebModeRoute } = await import('../src/host/web-mode.mjs')
   let preferences = { coexist: true, exclusive: false, defaultMode: 'dsh' }

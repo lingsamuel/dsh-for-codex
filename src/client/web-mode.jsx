@@ -42,7 +42,7 @@ const row = { display: 'flex', alignItems: 'center', justifyContent: 'space-betw
 const settingsRow = { ...row, gap: 16, padding: '10px 0', borderBlockEnd: '1px solid var(--dsw-alias-border-l2)' }
 const description = { color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: 1.5, margin: '2px 0 0' }
 
-function leaveBlock(ctx, hasModelDraft) {
+export function leaveBlock(ctx, hasModelDraft) {
   if (document.querySelector('[data-codex-pending-edit]')) return 'submission'
   let unsaved = hasModelDraft?.() || Boolean(document.querySelector('[data-codex-unsaved-edit], [data-queue-dock] textarea'))
   const sessions = ctx.get('sessions')

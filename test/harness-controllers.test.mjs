@@ -132,6 +132,62 @@ test('失效子会话只清理同一个待恢复的导航地址', async () => {
   assert.deepEqual(selection.getSnapshot(), { sessionId: 'dsh-current' })
 })
 
+test('极简聚合保留 Codex 原生 ID，且 ACP 与同 ID 会话独立写入', async () => {
+  const codex = source('codex')
+  const grok = source('grok')
+  const { sessions, workspaces, sessionIdentity } = createHarnessControllers([codex, grok], undefined, 'codex')
+  assert.equal(harnessSessionId('codex', 'same', 'codex'), 'same')
+  assert.deepEqual(sessions.list.getSnapshot().ids, ['same', 'blank', 'grok:same', 'grok:blank'])
+  assert.deepEqual(sessionIdentity('same'), { sourceId: 'codex', nativeId: 'same' })
+  assert.deepEqual(workspaces.list.getSnapshot().items[0].sessionIds, ['same', 'blank', 'grok:same', 'grok:blank'])
+  for (const id of ['same', 'grok:same']) {
+    await sessions.using(id, { source: 'mainView' }, ({ binding }) => binding.session.prompt([], 'queue'))
+  }
+  assert.equal(codex.calls.find(([action]) => action === 'prompt')[1], 'same')
+  assert.equal(grok.calls.find(([action]) => action === 'prompt')[1], 'same')
+  assert.equal(await sessions.create({ workspaceId: 'codex-project', agentPreset: harnessPresetId('grok') }), 'grok:blank')
+})
+
+test('Codex 目录离线时极简聚合仍就绪到 ACP 来源', () => {
+  const codex = source('codex', 'pending')
+  const grok = source('grok')
+  const { sessions, workspaces } = createHarnessControllers([codex, grok], undefined, 'codex')
+  assert.equal(sessions.list.getSnapshot().phase, 'ready')
+  assert.equal(workspaces.list.getSnapshot().phase, 'ready')
+  const ref = sessions.retain('grok:same', { source: 'mainView' })
+  assert.equal(ref.binding.sessionId, 'grok:same')
+  ref.release()
+})
+
+test('极简聚合的 ACP 名称可与 Codex 原生工作区前缀相同', async () => {
+  const codex = source('codex')
+  const agent = source('project')
+  codex.workspaces.list.set({ ...codex.workspaces.list.getSnapshot(),
+    items: [{ ...codex.workspace, workspaceId: 'project:fixture' }] })
+  agent.workspaces.list.set({ ...agent.workspaces.list.getSnapshot(),
+    items: [{ ...agent.workspace, workspaceId: '/other', path: '/other' }] })
+  const { workspaces, workspaceIdentity } = createHarnessControllers([codex, agent], undefined, 'codex')
+  const [original, external] = workspaces.list.getSnapshot().items
+  assert.equal(original.workspaceId, 'project:fixture')
+  assert.deepEqual(workspaceIdentity(original.workspaceId), { sourceId: 'codex', nativeId: 'project:fixture' })
+  assert.deepEqual(workspaceIdentity(external.workspaceId), { sourceId: 'project', nativeId: '/other' })
+  await workspaces.rename(original.workspaceId, 'Codex 原生项目')
+  assert.deepEqual(codex.calls.at(-1), ['rename', 'project:fixture', 'Codex 原生项目'])
+  assert.equal(agent.calls.length, 0)
+})
+
+test('极简聚合的 Codex 专属控件识别原始会话，保留 ACP 来源边界', async t => {
+  const { codexDisplaySessionId, codexNativeSessionId, codexNativeWorkspaceId } = await import('../src/client/native-dsh/codex-session-id.js')
+  const before = globalThis.__DSH_CODEX_WEB_MODE__
+  t.after(() => { globalThis.__DSH_CODEX_WEB_MODE__ = before })
+  globalThis.__DSH_CODEX_WEB_MODE__ = { standalone: true, acpAgents: [{ id: 'grok' }, { id: 'project' }] }
+  assert.equal(codexDisplaySessionId('same'), 'same')
+  assert.equal(codexNativeSessionId('same'), 'same')
+  assert.equal(codexNativeSessionId('grok:same'), undefined)
+  assert.equal(codexNativeSessionId(undefined), undefined)
+  assert.equal(codexNativeWorkspaceId('project:fixture'), 'project:fixture')
+})
+
 test('聚合在控制器已经可用时单独等待保存的外部会话恢复', async () => {
   const dsh = source('dsh')
   const codex = source('codex', 'pending')

@@ -1,4 +1,5 @@
 export const codexFileScopePrefix = 'codex:'
+export const standaloneExternalWorkspacePrefix = 'harness-workspace:'
 export const nativeSessionClient = '@deepseek-ai/dsh-api-session-controller'
 export const nativeControllerPackages = {
   sessions: nativeSessionClient,

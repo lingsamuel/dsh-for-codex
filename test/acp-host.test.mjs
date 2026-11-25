@@ -1,21 +1,24 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
-import { createAcpRoutes } from '../src/host/acp/routes.mjs'
+import { createAcpRuntime } from '../src/host/acp/routes.mjs'
 
 const cwd = process.cwd()
 
 // 夹具从真正的 ACP SDK Agent 启动。跨进程日志核对浏览器重试是否重复发送了原生请求。
 async function fixture() {
   const { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } = await import('@agentclientprotocol/sdk')
-  const { appendFileSync } = await import('node:fs')
+  const { appendFileSync, existsSync } = await import('node:fs')
   const { Writable, Readable } = await import('node:stream')
-  const { ACP_FIXTURE_LOG: file, ACP_FIXTURE_CAPABILITIES: capabilityMode, ACP_FIXTURE_SECRET: secret } = process.env
-  const record = (method, params = {}) => appendFileSync(file, JSON.stringify({ method, ...params }) + '\n')
+  const { ACP_FIXTURE_LOG: file, ACP_FIXTURE_CAPABILITIES: capabilityMode, ACP_FIXTURE_SECRET: secret,
+    ACP_FIXTURE_VARIANT: variant } = process.env
+  const marker = process.argv[1]
+  const record = (method, params = {}) => appendFileSync(file,
+    JSON.stringify({ method, ...params, ...(variant && { variant }), ...(marker && { marker }) }) + '\n')
   record('spawn', { pid: process.pid, ambientCredential: Object.hasOwn(process.env, 'ACP_FIXTURE_AMBIENT_TOKEN'),
     explicitCredential: secret === 'private-value-that-must-not-appear' })
   let thinking = 'low'
@@ -58,6 +61,9 @@ async function fixture() {
       record('load', params)
       if (capabilityMode === 'auth') throw RequestError.authRequired(undefined, secret)
       if (capabilityMode !== 'full') throw new Error(secret)
+      if (params.sessionId === 'gated') {
+        while (!existsSync(file + '.gate')) await new Promise(resolve => setTimeout(resolve, 10))
+      }
       await reply(client, params.sessionId, 'user_message_chunk', 'previous prompt')
       await reply(client, params.sessionId, 'agent_message_chunk', 'previous answer')
       return { configOptions: configOptions() }
@@ -103,7 +109,19 @@ async function fixture() {
   await app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin))).closed
 }
 
-async function host(t, capabilities = 'full') {
+async function assertProcessExited(pid) {
+  const expires = Date.now() + 2_000
+  while (true) {
+    try { process.kill(pid, 0) } catch (error) {
+      if (error.code !== 'ESRCH') throw error
+      return
+    }
+    assert.ok(Date.now() < expires, '应回收 Agent 进程')
+    await delay(10)
+  }
+}
+
+async function host(t, capabilities = 'full', watchSettings = false) {
   await mkdir('.runtime', { recursive: true })
   const directory = await mkdtemp(join('.runtime', 'acp-host-test-'))
   const file = join(process.cwd(), directory, 'messages.jsonl')
@@ -117,10 +135,18 @@ async function host(t, capabilities = 'full') {
     if (previousCredential === undefined) delete process.env.ACP_FIXTURE_AMBIENT_TOKEN
     else process.env.ACP_FIXTURE_AMBIENT_TOKEN = previousCredential
   })
-  const routes = createAcpRoutes([{ id: 'fixture', name: 'Fixture Agent', command: process.execPath,
+  const configuration = { id: 'fixture', name: 'Fixture Agent', command: process.execPath,
     args: ['--input-type=module', '--eval', `(${fixture.toString()})()`],
     env: { ACP_FIXTURE_LOG: file, ACP_FIXTURE_SECRET: secret, ACP_FIXTURE_CAPABILITIES: capabilities },
-  }], owner.signal, subprocess)
+  }
+  let publishSettings
+  const subscribe = publish => {
+    publishSettings = publish
+    return () => { publishSettings = undefined }
+  }
+  const { routes, drainingAgents } = createAcpRuntime(
+    [configuration], owner.signal, subprocess, ...(watchSettings ? [subscribe] : []),
+  )
   async function messages() {
     const text = await readFile(file, 'utf8').catch(error => {
       if (error.code !== 'ENOENT') throw error
@@ -133,17 +159,7 @@ async function host(t, capabilities = 'full') {
     try {
       await ctx.fiber.dispose()
       const processes = (await messages()).filter(({ method }) => method === 'spawn').map(({ pid }) => pid)
-      for (const pid of processes) {
-        const expires = Date.now() + 2_000
-        while (true) {
-          try { process.kill(pid, 0) } catch (error) {
-            if (error.code !== 'ESRCH') throw error
-            break
-          }
-          assert.ok(Date.now() < expires, '关闭 Host 后应回收 Agent 进程')
-          await delay(10)
-        }
-      }
+      for (const pid of processes) await assertProcessExited(pid)
     } finally {
       await rm(directory, { recursive: true })
     }
@@ -165,8 +181,8 @@ async function host(t, capabilities = 'full') {
     assert.equal(response.status, status)
     return response.json()
   }
-  async function watch(sessionId) {
-    const response = await fetch('watch', { agentId: 'fixture', sessionId, cwd }, { signal: owner.signal })
+  async function watch(sessionId, agentId = 'fixture', signal = owner.signal) {
+    const response = await fetch('watch', { agentId, sessionId, cwd }, { signal })
     assert.equal(response.status, 200)
     assert.match(response.headers.get('content-type'), /^text\/event-stream/)
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -191,11 +207,146 @@ async function host(t, capabilities = 'full') {
     until.closed = async () => (await reader.read()).done
     return until
   }
-  return { action, json, watch, messages, secret }
+  async function waitForMessage(predicate) {
+    const expires = Date.now() + 2_000
+    while (true) {
+      const match = (await messages()).find(predicate)
+      if (match) return match
+      assert.ok(Date.now() < expires, '应收到所等的 Agent 事件')
+      await delay(10)
+    }
+  }
+  return { action, json, watch, fetch, messages, secret, configuration, waitForMessage, drainingAgents,
+    update: configurations => publishSettings?.(configurations),
+    allowLoad: () => writeFile(file + '.gate', ''),
+    get subscribed() { return publishSettings !== undefined },
+    shutdown: () => owner.abort(),
+  }
 }
 
 const prompt = (sessionId, requestId, text) => ({ action: 'prompt', sessionId, requestId, content: [{ type: 'text', text }] })
 const finished = count => state => state.log.filter(entry => entry.kind === 'done').length === count
+
+test('ACP 来源实时添加和启用，等价启动配置与名称修改沿用进程', { timeout: 7_000 }, async t => {
+  const source = await host(t, 'full', true)
+  const { configuration, json, action, messages, update } = source
+  const other = { ...configuration, id: 'other', name: 'Other Agent',
+    env: { ...configuration.env, ACP_FIXTURE_VARIANT: 'other' } }
+  update([{ ...other, enabled: false }, configuration])
+  assert.equal((await json('agents')).agents.some(({ id }) => id === 'other'), false)
+  await action({ action: 'new', agentId: 'other', cwd }, 404)
+
+  update([other, configuration])
+  assert.deepEqual((await json('agents')).agents, [{ id: 'other', name: 'Other Agent' }, { id: 'fixture', name: 'Fixture Agent' }])
+  await action({ action: 'new', agentId: 'other', cwd })
+  await json('sessions', { agentId: 'fixture' })
+  update([other, { ...configuration, name: 'Renamed Agent', enabled: true, args: [...configuration.args],
+    env: Object.fromEntries(Object.entries(configuration.env).reverse()) }])
+  assert.equal((await json('agents')).agents[1].name, 'Renamed Agent')
+  await json('sessions', { agentId: 'fixture' })
+  assert.deepEqual((await messages()).filter(event => event.method === 'spawn').map(event => event.variant), ['other', undefined])
+  source.shutdown()
+  assert.equal(source.subscribed, false)
+})
+
+test('正在审批的 ACP 轮次完成后才切换启动配置，回执与其他来源保持可用', { timeout: 7_000 }, async t => {
+  const { configuration, json, action, watch, messages, update } = await host(t, 'full', true)
+  const other = { ...configuration, id: 'other', name: 'Other Agent',
+    env: { ...configuration.env, ACP_FIXTURE_VARIANT: 'other' } }
+  update([configuration, other])
+  const observed = await watch('existing')
+  await observed(state => state.status === 'idle')
+  const otherObserved = await watch('existing', 'other')
+  await otherObserved(state => state.status === 'idle')
+  const input = prompt('existing', 'before-restart', 'approval')
+  await action(input)
+  const pending = await observed(state => state.permissions.length === 1)
+  const [{ requestId }] = pending.permissions
+
+  update([{ ...configuration, args: [...configuration.args, '--', 'latest'],
+    env: { ...configuration.env, ACP_FIXTURE_VARIANT: 'updated' } }, other])
+  await json('sessions', { agentId: 'fixture' })
+  await action({ ...prompt('existing', 'other-input', 'other source'), agentId: 'other' })
+  await otherObserved(finished(1))
+  assert.equal((await messages()).filter(event => event.method === 'spawn').length, 2)
+
+  const next = prompt('existing', 'after-restart', 'next input')
+  const writing = action(next)
+  await action({ action: 'permission', sessionId: 'existing', requestId, optionId: 'allow-native' })
+  assert.equal((await observed(finished(1))).log.at(-1).stopReason, 'end_turn')
+  await writing
+  const reopened = await watch('existing')
+  const result = await reopened(finished(1))
+  assert.deepEqual(result.acceptedRequestIds, [input.requestId, next.requestId])
+  assert.equal(result.log.at(-2).update.content.text, 'next input')
+  assert.deepEqual(await action(input), { accepted: true })
+  const received = await messages()
+  assert.deepEqual(received.filter(event => event.method === 'spawn').map(event => event.variant), [undefined, 'other', 'updated'])
+  assert.deepEqual(received.filter(event => event.method === 'prompt').map(event => [event.text, event.variant, event.marker]), [
+    ['approval', undefined, undefined],
+    ['other source', 'other', undefined],
+    ['next input', 'updated', 'latest'],
+  ])
+})
+
+test('原生恢复尚在准备 ACP 提交时保留旧连接，已接收的请求能继续提交', { timeout: 7_000 }, async t => {
+  const { configuration, json, action, watch, messages, update, waitForMessage, allowLoad } = await host(t, 'full', true)
+  const writing = action({ ...prompt('gated', 'preparing', 'approval'), cwd })
+  await waitForMessage(event => event.method === 'load' && event.sessionId === 'gated')
+  update([{ ...configuration, env: { ...configuration.env, ACP_FIXTURE_VARIANT: 'updated' } }])
+  await json('sessions', { agentId: 'fixture' })
+  await allowLoad()
+  assert.deepEqual(await writing, { accepted: true })
+  const observed = await watch('gated')
+  await observed(state => state.permissions.length === 1)
+  assert.equal((await messages()).filter(event => event.method === 'spawn').length, 1)
+  await action({ action: 'cancel', sessionId: 'gated' })
+  assert.equal((await observed(finished(1))).log.at(-1).stopReason, 'cancelled')
+  await json('sessions', { agentId: 'fixture' })
+  const received = await messages()
+  assert.deepEqual(received.filter(event => event.method === 'spawn').map(event => event.variant), [undefined, 'updated'])
+  assert.deepEqual(received.filter(event => event.method === 'prompt').map(event => event.variant), [undefined])
+})
+
+for (const remove of [false, true]) {
+  const operation = remove ? '移除' : '停用'
+  test(`${operation} ACP 来源后刷新仍能发现正在审批的轮次，结束后收起来源`, { timeout: 7_000 }, async t => {
+    const { configuration, json, fetch, action, watch, messages, update, drainingAgents } = await host(t, 'full', true)
+    const browser = new AbortController()
+    const { sessions } = await json('sessions', { agentId: 'fixture' })
+    const observed = await watch('existing', 'fixture', browser.signal)
+    await observed(state => state.status === 'idle')
+    const input = prompt('existing', 'while-disabling', 'approval')
+    await action(input)
+    const pending = await observed(state => state.permissions.length === 1)
+    const [{ requestId }] = pending.permissions
+    const [{ pid }] = await messages()
+    update(remove ? [] : [{ ...configuration, name: 'Renamed Agent', enabled: false }])
+    assert.deepEqual(await json('agents'), { agents: [] })
+    assert.deepEqual(drainingAgents(), [{ id: 'fixture', name: 'Fixture Agent' }])
+    browser.abort()
+    assert.deepEqual((await json('sessions', { agentId: 'fixture' })).sessions, [sessions[0]])
+    assert.deepEqual((await json('sessions', { agentId: 'fixture', cwd: join(cwd, 'other') })).sessions, [])
+    assert.equal((await messages()).filter(event => event.method === 'list').length, 2)
+    assert.equal((await fetch('watch', { agentId: 'fixture', sessionId: 'next-page', cwd })).status, 404)
+    await action({ action: 'new', cwd }, 404)
+    await action(prompt('existing', 'additional', 'extra input'), 404)
+    const rejoined = await watch('existing')
+    assert.equal((await rejoined(state => state.permissions.length === 1)).permissions[0].requestId, requestId)
+    if (remove) await action({ action: 'cancel', sessionId: 'existing' })
+    else await action({ action: 'permission', sessionId: 'existing', requestId, optionId: 'allow-native' })
+    assert.equal((await rejoined(finished(1))).log.at(-1).stopReason, remove ? 'cancelled' : 'end_turn')
+    assert.deepEqual(drainingAgents(), [])
+    await assertProcessExited(pid)
+    assert.equal((await fetch('sessions', { agentId: 'fixture' })).status, 404)
+    assert.equal((await fetch('watch', { agentId: 'fixture', sessionId: 'existing', cwd })).status, 404)
+    if (!remove) {
+      update([configuration])
+      assert.deepEqual(await action(input), { accepted: true })
+      assert.equal((await messages()).filter(event => event.method === 'spawn').length, 1)
+    }
+  })
+}
 
 test('无可选能力时保持已建会话可用，配置仅在 Host 持有', { timeout: 7_000 }, async t => {
   const { action, json, watch, messages, secret } = await host(t, 'partial')

@@ -34,7 +34,8 @@ export class CodexFileUploadRuntime extends FileUploadRuntime {
 }
 
 /** 聚合页沿用已装配的上传服务，普通文件与图片均按发起会话转交。 */
-export function installAggregateCodexFileUpload(ctx) {
+export function installAggregateCodexFileUpload(ctx, standalone = false) {
+  if (standalone) ctx.plugin(FileUploadRuntime)
   return ctx.inject(['fileUpload'], scope => scope.effect(() => {
     const runtime = scope.fileUpload
     const { upload, post } = runtime

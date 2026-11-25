@@ -52,11 +52,11 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate = false) {
   const catalog = createHistoryCatalog(signal)
   ctx.slots.provideRoot({ hooks: { codexHistory: catalog.store } })
   // 复用原生上传组件，文件走 Codex 的独立路由。
-  if (aggregate) installAggregateCodexFileUpload(ctx)
+  if (aggregate) installAggregateCodexFileUpload(ctx, standalone)
   else ctx.plugin(CodexFileUploadRuntime)
   if (standalone) {
     installSidebarBrand(ctx)
-    installCodexFileScope(ctx, false)
+    installCodexFileScope(ctx, false, aggregate)
   }
   installComposer(ctx, catalog.store, ownsSession)
   installAccountQuota(ctx, catalog.accountRateLimits, ownsSession)
@@ -72,7 +72,13 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate = false) {
     },
     start() {
       controllers.start()
-      if (!aggregate) installCodexSchedule(ctx, signal)
+      if (standalone && aggregate) {
+        // 极简聚合仍管理 Codex 的定时任务。任务选择器只读取其能够投递的会话。
+        const schedule = ctx.isolate('sessions').isolate('workspaces')
+        schedule.provide('sessions', sessions)
+        schedule.provide('workspaces', workspaces)
+        installCodexSchedule(schedule, signal)
+      } else if (!aggregate) installCodexSchedule(ctx, signal)
     },
     installControls() {
       installTrajectory(ctx, aggregate)

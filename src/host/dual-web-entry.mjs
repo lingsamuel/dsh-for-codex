@@ -10,10 +10,10 @@ function scriptValue(value) {
 }
 
 /** 在本页地址固定入口，装配对应的原生与 Codex 会话来源。 */
-export function installDualWebEntry(ctx, state, acpAgents = []) {
+export function installDualWebEntry(ctx, state, getAcpSources = () => ({})) {
   ctx.inject(['webServer', 'clientModules'], scope => scope.on('webserver/index-inject', (table, peer) => {
     const codexBoot = scriptValue(selectCodexBoot(scope.clientModules.graphFor(peer.principal)))
-    const status = scriptValue({ ...webModeStatus(state), ...(acpAgents.length && { acpAgents }) })
+    const status = scriptValue({ ...webModeStatus(state), ...getAcpSources() })
     // 交接画面要先于 DSH 的 head 同步启动脚本，避免脚本尚未到达时露出空白页。
     table.unshift({ kind: 'style', text: `
       ${modeHandoffStyles}
@@ -61,6 +61,22 @@ export function installDualWebEntry(ctx, state, acpAgents = []) {
           globalThis.__DSH_RESUME_TERMINAL_CLOSES__ =
             (${installCodexStorageScope.toString()})(window.localStorage, Storage.prototype, status.mode);
         } catch {}
+      })();
+    ` })
+  }))
+}
+
+/** 极简入口沿用自身启动图和存储键，在页面启动时选择已启用的 ACP 来源。 */
+export function installStandaloneAcpEntry(ctx, getAcpSources) {
+  ctx.inject(['webServer'], scope => scope.on('webserver/index-inject', table => {
+    const status = scriptValue({ standalone: true, ...getAcpSources() })
+    table.unshift({ kind: 'script', placement: 'head', text: `
+      (() => {
+        const status = ${status};
+        const requested = new URLSearchParams(location.search).get('mode');
+        const hasSources = status.acpAgents.length || status.drainingAcpAgents?.length;
+        status.mode = hasSources && requested !== 'codex' ? 'aggregate' : 'codex';
+        globalThis.__DSH_CODEX_WEB_MODE__ = status;
       })();
     ` })
   }))

@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import test from 'node:test'
+import { openAcpSettings } from '../src/host/acp-settings.mjs'
+
+const settingsUrl = 'http://localhost/api/acp/settings'
+const grok = {
+  id: 'grok', name: 'Grok', command: '/opt/agent tools/grok', args: ['agent', 'stdio'],
+  env: { GROK_TOKEN: 'legacy-secret', LOG_LEVEL: 'debug' },
+}
+
+async function fixture(t, legacyAgents = []) {
+  await mkdir('.runtime', { recursive: true })
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'acp-settings-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const profile = { dir }
+  const warnings = []
+  const open = (agents = legacyAgents) => openAcpSettings(profile, agents, warning => warnings.push(warning))
+  return { profile, warnings, open, settings: await open() }
+}
+
+async function get(route) {
+  const response = await route.fetch(new Request(settingsUrl))
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  return response.json()
+}
+
+function post(route, body) {
+  return route.fetch(new Request(settingsUrl, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }))
+}
+
+test('首次打开使用旧配置中的稳定 ID 和启动参数，网页只收到环境变量名', async t => {
+  const { settings, warnings } = await fixture(t, [grok, { ...grok, id: 'codex' }])
+  assert.deepEqual(settings.agents, [{ ...grok, enabled: true }])
+  assert.equal(warnings.length, 1)
+  assert.deepEqual(await get(settings.route), {
+    revision: 0,
+    agents: [{
+      id: grok.id, name: grok.name, command: grok.command, args: grok.args,
+      envKeys: ['GROK_TOKEN', 'LOG_LEVEL'], enabled: true,
+    }],
+  })
+})
+
+test('首次保存迁移旧 Agent，新 Agent 保持 Host 分配的 ID 和配置', async t => {
+  const { settings, open } = await fixture(t, [grok])
+  const { revision } = await get(settings.route)
+  const response = await post(settings.route, {
+    revision, action: 'add', id: 'chosen-in-browser', name: 'Example', command: 'example',
+    env: { EXAMPLE_TOKEN: 'new-secret' }, enabled: false,
+  })
+  assert.equal(response.status, 200)
+  const added = await response.json()
+  assert.equal(added.revision, revision + 1)
+  const [migrated, created] = added.agents
+  assert.equal(migrated.id, grok.id)
+  assert.match(created.id, /^[a-z\d_-]+$/i)
+  assert.notEqual(created.id, 'chosen-in-browser')
+  assert.deepEqual(created, {
+    id: created.id, name: 'Example', command: 'example', args: [], envKeys: ['EXAMPLE_TOKEN'], enabled: false,
+  })
+
+  const restarted = await open([{ ...grok, name: 'Changed in startup options' }])
+  assert.deepEqual(await get(restarted.route), added)
+  assert.deepEqual(restarted.agents, [{ ...grok, enabled: true }, {
+    id: created.id, name: 'Example', command: 'example', args: [], env: { EXAMPLE_TOKEN: 'new-secret' }, enabled: false,
+  }])
+})
+
+test('删除最后一个 Agent 后保存空列表，重启时不恢复旧来源', async t => {
+  const { settings, open } = await fixture(t, [grok])
+  const { revision } = await get(settings.route)
+  const response = await post(settings.route, { revision, action: 'remove', id: grok.id })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { revision: revision + 1, agents: [] })
+  const restarted = await open()
+  assert.deepEqual(restarted.agents, [])
+  assert.deepEqual(await get(restarted.route), { revision: revision + 1, agents: [] })
+})
+
+test('并行编辑相同版本时只保存其中一条，冲突回执包含当前的公开设置', async t => {
+  const { settings, open } = await fixture(t, [grok])
+  const { revision } = await get(settings.route)
+  const edit = { revision, action: 'update', id: grok.id }
+  const responses = await Promise.all([
+    post(settings.route, { ...edit, name: 'Edited' }),
+    post(settings.route, { ...edit, enabled: false }),
+  ])
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409])
+  const saved = await responses.find(response => response.status === 200).json()
+  const { error, ...conflict } = await responses.find(response => response.status === 409).json()
+  assert.equal(typeof error, 'string')
+  assert.deepEqual(conflict, saved)
+  assert.deepEqual(saved.agents[0].envKeys, ['GROK_TOKEN', 'LOG_LEVEL'])
+  assert.equal(saved.agents[0].env, undefined)
+  assert.deepEqual(await get((await open()).route), saved)
+})
+
+test('更新环境变量时保留未修改的值，并通知 Host 更新完整配置', async t => {
+  const { settings, open } = await fixture(t, [grok])
+  const { route, subscribe } = settings
+  const updates = []
+  const unsubscribe = subscribe(agents => updates.push(agents))
+  const { revision } = await get(route)
+  const response = await post(route, {
+    revision, action: 'update', id: grok.id, enabled: false,
+    env: { LOG_LEVEL: null, TRACE_TOKEN: 'new-secret', OPTIONAL_OVERRIDE: '' },
+  })
+  assert.equal(response.status, 200)
+  const snapshot = await response.json()
+  assert.deepEqual(snapshot.agents, [{
+    id: grok.id, name: grok.name, command: grok.command, args: grok.args,
+    envKeys: ['GROK_TOKEN', 'TRACE_TOKEN', 'OPTIONAL_OVERRIDE'], enabled: false,
+  }])
+  const changed = {
+    ...grok, enabled: false, env: { GROK_TOKEN: 'legacy-secret', TRACE_TOKEN: 'new-secret', OPTIONAL_OVERRIDE: '' },
+  }
+  assert.deepEqual(updates, [[changed]])
+  assert.deepEqual(settings.agents, [changed])
+  assert.deepEqual((await open()).agents, [changed])
+
+  unsubscribe()
+  assert.equal((await post(route, { revision: snapshot.revision, action: 'remove', id: grok.id })).status, 200)
+  assert.deepEqual(updates, [[changed]])
+})
+
+test('拒绝无效的 ACP 启动配置并保留当前版本', async t => {
+  const { settings } = await fixture(t, [grok])
+  const before = await get(settings.route)
+  for (const patch of [{ command: ' ' }, { args: [1] }, { env: { TOKEN: 5 } }, { env: null }, { enabled: 'false' }]) {
+    const response = await post(settings.route, { revision: before.revision, action: 'update', id: grok.id, ...patch })
+    assert.equal(response.status, 400)
+  }
+  assert.deepEqual(await get(settings.route), before)
+})
+
+test('保存失败时保留原版本，恢复写入可用后按原版本重试', async t => {
+  const { profile, settings, open } = await fixture(t, [grok])
+  const unavailable = join(profile.dir, 'dsh-codex')
+  await writeFile(unavailable, '目录暂不可用')
+  const original = await get(settings.route)
+  const edit = { revision: original.revision, action: 'update', id: grok.id, name: 'Renamed' }
+  const updates = []
+  settings.subscribe(agents => updates.push(agents))
+  const failed = await post(settings.route, edit)
+  assert.equal(failed.status, 500)
+  assert.deepEqual(await get(settings.route), original)
+  assert.deepEqual(updates, [])
+
+  await rm(unavailable)
+  const response = await post(settings.route, edit)
+  assert.equal(response.status, 200)
+  assert.deepEqual(updates, [[{ ...grok, name: 'Renamed', enabled: true }]])
+  assert.deepEqual(await get((await open()).route), await response.json())
+})
+
+test('已保存的文件损坏时不重新启用旧配置，也不显示文件内容', async t => {
+  const { profile, open } = await fixture(t, [grok])
+  const path = join(profile.dir, 'dsh-codex')
+  await mkdir(path)
+  await writeFile(join(path, 'acp-settings.json'), 'legacy-secret')
+  await assert.rejects(open(), { message: 'ACP Agent 设置文件格式无效。' })
+})
