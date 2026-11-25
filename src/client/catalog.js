@@ -36,7 +36,7 @@ function threadCreatedAt(thread) {
 }
 
 /** 会话状态由侧栏和主区共享，原生数据仅留在页面内存。 */
-export function createHistoryCatalog(signal) {
+export function createHistoryCatalog(signal, open) {
   const openedAt = Date.now()
   const emptyTerminals = new Map()
   const backgroundTerminals = createSnapshotStore(emptyTerminals)
@@ -444,7 +444,7 @@ export function createHistoryCatalog(signal) {
     },
     backgroundTerminals: true,
     accountRateLimits: true,
-  }, signal)
+  }, signal, open)
   void refresh()
   void loadArchived()
   window.addEventListener('focus', () => { void refresh() }, { signal })

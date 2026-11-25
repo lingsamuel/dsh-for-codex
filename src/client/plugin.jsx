@@ -10,16 +10,17 @@ import { installHarnessPicker } from './native-dsh/harness-picker.jsx'
 import { clearUnavailableChildSelection, readAggregateSelection } from './native-dsh/harness-selection.js'
 import { installWebMode } from './web-mode.jsx'
 import { webModePath } from '../shared/web-mode.js'
+import { installClientSubscriptions } from './web-subscriptions.js'
 
-export const inject = ['slots', 'locale']
+export const inject = ['slots', 'locale', 'remote']
 
-function installAggregatePage(ctx, signal, mode, native) {
+function installAggregatePage(ctx, signal, mode, open, native) {
   if (signal.aborted) return
-  const codex = createCodexAdapter(ctx, signal, mode.standalone === true, true)
+  const codex = createCodexAdapter(ctx, signal, mode.standalone === true, true, open)
   const base = native?.workspaces ?? codex.workspaces
-  const agents = (mode.acpAgents ?? []).map(agent => createAcpAdapter(ctx, signal, agent, base))
+  const agents = (mode.acpAgents ?? []).map(agent => createAcpAdapter(ctx, signal, agent, base, open))
   // 停用后的来源只保留正在处理的会话，刷新仍能找回待审批或可取消的轮次。
-  for (const agent of mode.drainingAcpAgents ?? []) agents.push({ ...createAcpAdapter(ctx, signal, agent, base), retiring: true })
+  for (const agent of mode.drainingAcpAgents ?? []) agents.push({ ...createAcpAdapter(ctx, signal, agent, base, open), retiring: true })
   const sources = [{ ...codex, id: 'codex', name: 'Codex' }, ...agents]
   if (native) sources.unshift({ ...native, id: 'dsh', name: 'DSH' })
   const selected = readAggregateSelection()
@@ -68,17 +69,16 @@ export async function apply(ctx) {
   installAcpSettings(ctx, controller.signal, refreshesSourceDirectory ? mode?.acpAgents ?? [] : undefined)
   if (mode && !standalone) {
     installWebMode(ctx, mode)
-    if (aggregate) {
-      await withNativeControllers(ctx, native => installAggregatePage(ctx, controller.signal, mode, native))
-      return
-    }
-    if (globalThis.__DSH_CODEX_WEB_MODE__?.mode !== 'codex') return
+    if (!aggregate && globalThis.__DSH_CODEX_WEB_MODE__?.mode !== 'codex') return
   }
+  const open = await installClientSubscriptions(ctx)
+  if (controller.signal.aborted) return
   if (aggregate) {
-    installAggregatePage(ctx, controller.signal, mode)
+    if (standalone) installAggregatePage(ctx, controller.signal, mode, open)
+    else await withNativeControllers(ctx, native => installAggregatePage(ctx, controller.signal, mode, open, native))
     return
   }
-  const source = createCodexAdapter(ctx, controller.signal, standalone)
+  const source = createCodexAdapter(ctx, controller.signal, standalone, false, open)
   provideSessionSource(ctx, source)
   source.start()
   installStartupPage(ctx, source.startupReady)

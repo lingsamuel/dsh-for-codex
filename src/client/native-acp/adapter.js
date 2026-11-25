@@ -29,7 +29,7 @@ async function waitForRead(operation, signal) {
 }
 
 /** ACP 来源使用 Agent 原生 ID，聚合控制器负责添加浏览器展示前缀。 */
-export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces) {
+export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   const infos = new Map()
   const bindings = new Map()
   const retention = new Map()
@@ -111,7 +111,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces) {
       const session = createAcpSession(fiber.ctx.extend({ [scopeId]: token }), signal, agent.id, info, (latest, observed) => {
         if (bindings.get(id)?.token !== token) return
         if (remember(id, latest, observed)) publish()
-      })
+      }, open)
       record = { ...session, fiber, token, connections: 0 }
       bindings.set(id, record)
     }

@@ -6,16 +6,16 @@ import { openLiveWatch } from '../src/client/live-watch.js'
 const encoder = new TextEncoder()
 
 function watch(t, handlers) {
-  const original = { document: globalThis.document, fetch: globalThis.fetch }
   const requests = []
-  globalThis.document = { baseURI: 'http://127.0.0.1:3190/' }
-  globalThis.fetch = async (input, options) => {
-    const { signal } = options
+  const open = async (kind, params, signal) => {
+    assert.equal(kind, 'codex')
+    const url = new URL('http://127.0.0.1:3190/api/codex/watch')
+    url.search = params.toString()
     return new Response(new ReadableStream({
       start(body) {
         signal.addEventListener('abort', () => body.error(signal.reason), { once: true })
         requests.push({
-          url: new URL(input), options,
+          url, signal,
           write: bytes => body.enqueue(bytes),
           send: text => body.enqueue(encoder.encode(text)),
           end: () => body.close(),
@@ -28,9 +28,8 @@ function watch(t, handlers) {
   t.after(async () => {
     lifetime.abort()
     await nextTurn()
-    Object.assign(globalThis, original)
   })
-  openLiveWatch('thread', handlers, lifetime.signal)
+  openLiveWatch('thread', handlers, lifetime.signal, open)
   return { requests, lifetime, advance: async ms => { t.mock.timers.tick(ms); await nextTurn() } }
 }
 
@@ -49,7 +48,6 @@ test('慢投影期间不处理后续帧或检查点，重连使用已应用游�
   })
   assert.equal(requests.length, 1)
   const [first] = requests
-  assert.equal(first.options.cache, 'no-store')
   assert.equal(first.url.searchParams.get('itemCursor'), 'previous')
   const prefix = 'data: {"text":"'
   const bytes = encoder.encode(prefix + '正文"}\n\n')
@@ -115,7 +113,7 @@ test('投影失败后从最后成功的检查点继续', async t => {
   first.send('data: {"text":"failure"}\n\nid: invalid\nevent: history-checkpoint\ndata: {}\n\n')
   await nextTurn()
   assert.deepEqual(applied, ['first', 'valid'])
-  assert.equal(first.options.signal.aborted, true)
+  assert.equal(first.signal.aborted, true)
   await advance(3_000)
   assert.equal(requests[1].url.searchParams.get('itemCursor'), 'valid')
 })
@@ -132,12 +130,12 @@ test('连接初始化失败时关闭流并保留检查点', async t => {
   first.send('data: {"text":"ignored"}\n\nid: skipped\nevent: history-checkpoint\ndata: {}\n\n')
   await nextTurn()
   assert.deepEqual(applied, [])
-  assert.equal(first.options.signal.aborted, true)
+  assert.equal(first.signal.aborted, true)
   await advance(3_000)
   assert.equal(requests[1].url.searchParams.get('itemCursor'), 'previous')
 })
 
-test('投影期间释放观察会取消 HTTP 请求，并丢弃后续检查点', async t => {
+test('投影期间释放观察会取消逻辑流，并丢弃后续检查点', async t => {
   const gate = Promise.withResolvers()
   const received = Promise.withResolvers()
   const checkpoints = []
@@ -153,7 +151,7 @@ test('投影期间释放观察会取消 HTTP 请求，并丢弃后续检查点',
   first.send('data: {"text":"first"}\n\nid: stale\nevent: history-checkpoint\ndata: {}\n\n')
   const connection = await received.promise
   lifetime.abort()
-  assert.equal(first.options.signal.aborted, true)
+  assert.equal(first.signal.aborted, true)
   assert.equal(connection.aborted, true)
   gate.resolve()
   await nextTurn()
@@ -176,13 +174,13 @@ test('心跳与大帧的部分数据延长网络空闲时间，停止观察时�
   await nextTurn()
   await advance(35_000)
   assert.deepEqual(frames, [])
-  assert.equal(first.options.signal.aborted, false)
+  assert.equal(first.signal.aborted, false)
   await advance(10_000)
-  assert.equal(first.options.signal.aborted, true)
+  assert.equal(first.signal.aborted, true)
   await advance(3_000)
   assert.equal(requests.length, 2)
   lifetime.abort()
-  assert.equal(requests[1].options.signal.aborted, true)
+  assert.equal(requests[1].signal.aborted, true)
   await advance(60_000)
   assert.equal(requests.length, 2)
 })

@@ -3,17 +3,17 @@ import { EventSourceParserStream } from 'eventsource-parser/stream'
 const idleTimeoutMs = 45_000
 const retryDelayMs = 3_000
 
-/** 打开认证后的 SSE。侧栏的连接独立于当前会话的历史连接。 */
-export function openLiveWatch(threadId, { receive, changeMode, queue, questions, backgroundTerminals, accountRateLimits, itemCursor, checkpoint }, signal) {
+/** 通过 DSH Gateway 打开目录或会话订阅。两种订阅各自保存重连状态。 */
+export function openLiveWatch(threadId, { receive, changeMode, queue, questions, backgroundTerminals, accountRateLimits, itemCursor, checkpoint }, signal, open) {
   if (signal.aborted) return
-  const url = new URL('api/codex/watch', document.baseURI)
-  if (threadId) url.searchParams.set('threadId', threadId)
-  else url.searchParams.set('scope', 'catalog')
-  if (threadId && queue) url.searchParams.set('queue', '1')
-  if (threadId && questions) url.searchParams.set('questions', '1')
-  if (threadId && itemCursor) url.searchParams.set('itemCursor', itemCursor)
-  if (!threadId && backgroundTerminals) url.searchParams.set('backgroundTerminals', '1')
-  if (!threadId && accountRateLimits) url.searchParams.set('accountRateLimits', '1')
+  const params = new URLSearchParams()
+  if (threadId) params.set('threadId', threadId)
+  else params.set('scope', 'catalog')
+  if (threadId && queue) params.set('queue', '1')
+  if (threadId && questions) params.set('questions', '1')
+  if (threadId && itemCursor) params.set('itemCursor', itemCursor)
+  if (!threadId && backgroundTerminals) params.set('backgroundTerminals', '1')
+  if (!threadId && accountRateLimits) params.set('accountRateLimits', '1')
   let connection
   let retryTimer
 
@@ -36,7 +36,7 @@ export function openLiveWatch(threadId, { receive, changeMode, queue, questions,
 
     try {
       waitForBytes()
-      const response = await fetch(url, { cache: 'no-store', signal: attempt.signal })
+      const response = await open('codex', params, attempt.signal)
       stopWaiting()
       const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
       if (!response.ok || !response.body || contentType !== 'text/event-stream') throw new Error('无法打开 Codex 实时同步。')
@@ -64,8 +64,8 @@ export function openLiveWatch(threadId, { receive, changeMode, queue, questions,
           const cursor = id ?? ''
           if (await checkpoint?.(cursor, attempt.signal) === false) break
           attempt.signal.throwIfAborted()
-          if (cursor) url.searchParams.set('itemCursor', cursor)
-          else url.searchParams.delete('itemCursor')
+          if (cursor) params.set('itemCursor', cursor)
+          else params.delete('itemCursor')
         } else if (event === undefined || event === 'message') {
           if (await receive(JSON.parse(data), attempt.signal) === false) break
         }

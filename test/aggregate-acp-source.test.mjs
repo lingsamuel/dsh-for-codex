@@ -99,7 +99,12 @@ async function fixture(t) {
     scopeOf() {}, searchResultLimit: 0,
   } }
   const agent = { id: 'grok', name: 'Grok' }
-  const source = createAcpAdapter(root, lifecycle.signal, agent, nativeWorkspaces)
+  const source = createAcpAdapter(root, lifecycle.signal, agent, nativeWorkspaces, (kind, query, signal) => {
+    assert.equal(kind, 'acp')
+    const url = new URL('api/acp/watch', globalThis.document.baseURI)
+    url.search = query.toString()
+    return fetch(url, { signal })
+  })
   const aggregate = createHarnessControllers([native, source])
   root.provide('sessions', aggregate.sessions)
   root.provide('workspaces', aggregate.workspaces)

@@ -29,7 +29,7 @@ function pageBounds(entry) {
 }
 
 /** 给原版聊天渲染器提供由会话引用持有的原生历史、状态和待发送队列。 */
-export function createCodexHistory(ctx, thread, catalog, retention) {
+export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const controller = new AbortController()
   const { signal } = controller
   const address = subagentAddress(thread)
@@ -1133,7 +1133,7 @@ export function createCodexHistory(ctx, thread, catalog, retention) {
       receive, changeMode, queue: true, questions: selected, itemCursor,
       // 队列可能在等其他操作。只有当前连接的检查点可以推进会话游标。
       checkpoint: (cursor, connection) => enqueue(() => { itemCursor = cursor }, connection),
-    }, lifetime)
+    }, lifetime, open)
   }
   if (thread.localDraft) {
     opened = true

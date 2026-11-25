@@ -9,6 +9,7 @@ import { modelSelectionOf } from '../shared/model-selection.js'
 import { readOpeningHistory } from './history-window.mjs'
 import { defaultHistoryPreferences } from '../shared/history-preferences.js'
 import { observeAccountRateLimits } from './account-rate-limits.mjs'
+import { subscriptionPaths } from '../shared/web-subscriptions.js'
 
 const encoder = new TextEncoder()
 const heartbeatFrame = encoder.encode('event: heartbeat\ndata: {}\n\n')
@@ -56,12 +57,12 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage) {
   yield encodeBatch(finalPrefix)
 }
 
-/** 只消费 daemon 广播和原生历史读取增量，连接生命周期归当前 SSE 请求。 */
+/** 只消费 daemon 广播和原生历史读取增量，生产生命周期归当前订阅。 */
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
   watchTitleHistory) {
   const watchNativeUnread = createNativeUnreadMonitor()
   return {
-    path: '/api/codex/watch',
+    path: subscriptionPaths.codex,
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(request) {

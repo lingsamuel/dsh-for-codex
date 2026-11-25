@@ -49,8 +49,8 @@ function changeRetainCount(counts, key, delta) {
   else delete counts[key]
 }
 
-function codexBinding(ctx, thread, catalog, modelDrafts, permissionDrafts, worktreeDrafts, goalDrafts, retention, openWorktree, reviewSubmissionId) {
-  const history = createCodexHistory(ctx, thread, catalog, retention)
+function codexBinding(ctx, thread, catalog, modelDrafts, permissionDrafts, worktreeDrafts, goalDrafts, retention, openWorktree, reviewSubmissionId, open) {
+  const history = createCodexHistory(ctx, thread, catalog, retention, open)
   const modelDraft = sessionDraft(modelDrafts, thread.id)
   const permissionDraft = sessionDraft(permissionDrafts, thread.id)
   const worktreeDraft = sessionDraft(worktreeDrafts, thread.id)
@@ -83,7 +83,7 @@ function codexBinding(ctx, thread, catalog, modelDrafts, permissionDrafts, workt
 }
 
 /** 构造 Codex 的 DSH 控制器。注册完成后再接续导航，避免原生恢复先读到未初始化的目录。 */
-export function createCodexControllers(ctx, catalog, withForkFeedback, moveSidebarTerminals, aggregate = false) {
+export function createCodexControllers(ctx, catalog, withForkFeedback, moveSidebarTerminals, aggregate = false, open) {
   const displaySessionId = aggregate ? codexDisplaySessionId : id => id
   const savedDrafts = readLocalSessions()
   const localSessions = createSnapshotStore(savedDrafts.map(localThread))
@@ -245,7 +245,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
           }, 0)
         }
         record = { binding: codexBinding(fiber.ctx.extend({ [scopeId]: id }), thread, catalog,
-          modelDrafts, permissionDrafts, worktreeDrafts, goalDrafts, observer, openWorktree, acceptedId => reviewSubmissionId(id, acceptedId)), fiber }
+          modelDrafts, permissionDrafts, worktreeDrafts, goalDrafts, observer, openWorktree, acceptedId => reviewSubmissionId(id, acceptedId), open), fiber }
         bindings.set(id, record)
         if (!thread.localDraft) void catalog.loadChildren(id)
       }

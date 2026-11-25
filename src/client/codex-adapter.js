@@ -44,12 +44,12 @@ import { installTrajectory } from './native-dsh/trajectory.jsx'
 import { installCodexSchedule } from './native-dsh/schedule.js'
 
 /** 为 DSH 提供 Codex 会话来源及按启动顺序挂载的专属控件。 */
-export function createCodexAdapter(ctx, signal, standalone, aggregate = false) {
+export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
   const ownsSession = aggregate ? id => codexNativeSessionId(id) !== undefined : () => true
   const nativeThreadId = aggregate ? codexNativeSessionId : undefined
   const displaySessionId = aggregate ? codexDisplaySessionId : undefined
   if (!standalone) installCodexFileScope(ctx, true, aggregate)
-  const catalog = createHistoryCatalog(signal)
+  const catalog = createHistoryCatalog(signal, open)
   ctx.slots.provideRoot({ hooks: { codexHistory: catalog.store } })
   // 复用原生上传组件，文件走 Codex 的独立路由。
   if (aggregate) installAggregateCodexFileUpload(ctx, standalone)
@@ -61,7 +61,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate = false) {
   installComposer(ctx, catalog.store, ownsSession)
   installAccountQuota(ctx, catalog.accountRateLimits, ownsSession)
   const moveSidebarTerminals = installSidebarTerminals(ctx, aggregate)
-  const controllers = createCodexControllers(ctx, catalog, installForkFeedback(ctx), moveSidebarTerminals, aggregate)
+  const controllers = createCodexControllers(ctx, catalog, installForkFeedback(ctx), moveSidebarTerminals, aggregate, open)
   const { sessions, workspaces, startupReady, deleteSession } = controllers
   return {
     sessions,
@@ -77,8 +77,8 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate = false) {
         const schedule = ctx.isolate('sessions').isolate('workspaces')
         schedule.provide('sessions', sessions)
         schedule.provide('workspaces', workspaces)
-        installCodexSchedule(schedule, signal)
-      } else if (!aggregate) installCodexSchedule(ctx, signal)
+        installCodexSchedule(schedule, signal, open)
+      } else if (!aggregate) installCodexSchedule(ctx, signal, open)
     },
     installControls() {
       installTrajectory(ctx, aggregate)

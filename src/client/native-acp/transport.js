@@ -1,4 +1,4 @@
-import { EventSourceParserStream } from 'eventsource-parser/stream'
+import { watchSubscription } from '../web-subscriptions.js'
 
 function acpUrl(path, parameters) {
   const url = new URL(`api/acp/${path}`, document.baseURI)
@@ -6,7 +6,7 @@ function acpUrl(path, parameters) {
   return url
 }
 
-/** 同一页面的目录、操作和事件流共享 DSH 的认证与文档根路径。 */
+/** 同一页面的目录和操作共享 DSH 的认证与文档根路径。 */
 export async function acpRequest(path, parameters, signal, action) {
   const response = await fetch(acpUrl(path, parameters), {
     cache: 'no-store', signal,
@@ -23,37 +23,9 @@ export async function acpRequest(path, parameters, signal, action) {
   return data
 }
 
-/** SSE 可以重新读取权威快照，操作请求由各自的调用方提交一次。 */
-export function watchAcpSession(parameters, signal, receive, disconnected) {
-  let retry
-  async function connect() {
-    if (signal.aborted) return
-    let reader
-    const abort = () => { void reader?.cancel().catch(() => {}) }
-    try {
-      const response = await fetch(acpUrl('watch', parameters), { signal, cache: 'no-store' })
-      if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
-        throw new Error('无法读取 ACP 会话更新。')
-      }
-      signal.throwIfAborted()
-      reader = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream()).getReader()
-      signal.addEventListener('abort', abort, { once: true })
-      while (!signal.aborted) {
-        const frame = await reader.read()
-        signal.throwIfAborted()
-        if (frame.done) break
-        const { event, data } = frame.value
-        if (event === undefined || event === 'message' || event === 'snapshot') receive(JSON.parse(data))
-      }
-      if (!signal.aborted) disconnected(new Error('ACP 会话更新已断开。'))
-    } catch (error) {
-      if (!signal.aborted) disconnected(error)
-    } finally {
-      signal.removeEventListener('abort', abort)
-      abort()
-    }
-    if (!signal.aborted) retry = setTimeout(connect, 3_000)
-  }
-  signal.addEventListener('abort', () => clearTimeout(retry), { once: true })
-  void connect()
+// ACP 恢复后重新读取权威快照，操作由原调用方保存提交回执。
+export function watchAcpSession(open, parameters, signal, receive, disconnected) {
+  watchSubscription(open, 'acp', new URLSearchParams(parameters), signal, (data, event) => {
+    if (event === undefined || event === 'message' || event === 'snapshot') receive(JSON.parse(data))
+  }, disconnected)
 }

@@ -6,6 +6,8 @@ import { installCodexHost } from './codex-adapter.mjs'
 import { acpAgentMetadata } from './acp-configuration.mjs'
 import { openAcpSettings } from './acp-settings.mjs'
 import { createAcpRuntime } from './acp/routes.mjs'
+import { installHostSubscriptions } from './web-subscriptions.mjs'
+import { subscriptionPaths } from '../shared/web-subscriptions.js'
 
 export const name = pkg.name
 export const inject = ['connection', 'loader', 'attachments']
@@ -20,6 +22,19 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     return undefined
   })
   let acpRuntime
+  const subscriptions = new Map()
+  ctx.inject(['typert'], scope => installHostSubscriptions(scope, subscriptions))
+  function registerRoute(route, scope) {
+    if (route.methods.includes('GET') && Object.values(subscriptionPaths).includes(route.path)) {
+      scope.effect(() => {
+        subscriptions.set(route.path, route.fetch)
+        return () => {
+          if (subscriptions.get(route.path) === route.fetch) subscriptions.delete(route.path)
+        }
+      })
+    }
+    return scope.effect(() => scope.connection.fetch.register(route))
+  }
   const getAcpSources = () => {
     const acpAgents = acpAgentMetadata((settings?.agents ?? []).filter(agent => agent.enabled !== false))
     const drainingAcpAgents = acpRuntime?.drainingAgents()
@@ -40,16 +55,16 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
         lifetime.abort()
         if (acpRuntime === runtime) acpRuntime = undefined
       })
-      for (const route of runtime.routes) scope.effect(() => scope.connection.fetch.register({
+      for (const route of runtime.routes) registerRoute({
         ...route, fetch: request => !state || state.preferences.coexist && !state.preferences.exclusive
           ? route.fetch(request) : new Response(null, { status: 404 }),
-      }))
+      }, scope)
     })
   }
   const codexAvailable = () => !state || state.preferences.coexist || webModeFor(state.preferences) === 'codex'
-  const register = (route, scope = ctx) => scope.effect(() => scope.connection.fetch.register(state ? {
+  const register = (route, scope = ctx) => registerRoute(state ? {
     ...route,
     fetch: request => codexAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),
-  } : route))
+  } : route, scope)
   return installCodexHost(ctx, owner.signal, profile, !state, register, codexAvailable)
 }
