@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { parseEntryYaml, stringifyEntryYaml } from '@deepseek-ai/cordis-plugin-include'
@@ -70,7 +70,11 @@ test('默认启动保留旧 Profile 的配置和已保存的网页设置', { ski
     assert.equal(effective.filter(entry => entry.id === id && entry.disabled !== true).length, 1, id)
   }
   assert.equal(await readFile(patch, 'utf8'), previousPatch)
-  assert.equal(await readFile(manifest, 'utf8'), previousManifest)
+  const registered = JSON.parse(await readFile(manifest, 'utf8'))
+  const source = registered.dependencies?.[pluginName]
+  assert.match(source ?? '', /^link:/)
+  assert.equal(resolve(profile, source.slice('link:'.length)), root)
+  assert.deepEqual(registered, { ...JSON.parse(previousManifest), dependencies: { [pluginName]: source } })
   const disabledFiles = '- id: ui-sidebar-files\n  disabled: true\n'
   await writeFile(patch, previousPatch + disabledFiles)
   const disabled = parseEntryYaml(dump('--dump-config')).find(entry => entry.id === 'ui-sidebar-files')
@@ -87,7 +91,9 @@ test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: 
   const { root, profile, patch, dump } = await fixture(t)
   const oldPluginName = 'dsh-chatgpt'
   const manifest = join(profile, 'package.json')
+  const existingDependency = { 'another-plugin': 'link:../../another-plugin' }
   const previousManifest = JSON.stringify({ name: 'dsh-chatgpt-profile',
+    dependencies: existingDependency,
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
   })
   const defaults = parseEntryYaml(await readFile(join(root, 'profile', 'cordis.patch.yml'), 'utf8'))
@@ -106,7 +112,13 @@ test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: 
   ])
   assert.equal(effective.find(entry => entry.id === 'ui-conversation').config.busyEnterBehavior, 'steer')
   assert.equal(await readFile(patch, 'utf8'), previousPatch)
-  assert.equal(await readFile(manifest, 'utf8'), previousManifest)
+  const registered = JSON.parse(await readFile(manifest, 'utf8'))
+  const source = registered.dependencies?.[pluginName]
+  assert.match(source ?? '', /^link:/)
+  assert.equal(resolve(profile, source.slice('link:'.length)), root)
+  assert.deepEqual(registered, {
+    ...JSON.parse(previousManifest), dependencies: { ...existingDependency, [pluginName]: source },
+  })
 
   await writeFile(patch, previousPatch + stringifyEntryYaml([{ insert: [{ id: pluginName, name: pluginName }] }]))
   const upgraded = parseEntryYaml(dump('--dump-config'))
@@ -115,8 +127,12 @@ test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: 
 })
 
 test('临时 Profile 加载插件默认配置，并在进程退出后清理', { skip: process.platform === 'win32' }, async t => {
-  const { runtime, patch, dump } = await fixture(t)
+  const { root, runtime, profile, patch, dump } = await fixture(t)
   assert.equal(parseEntryYaml(dump('--dump-default-config')).find(entry => entry.id === pluginName)?.name, pluginName)
+  const manifest = JSON.parse(await readFile(join(profile, 'package.json'), 'utf8'))
+  const source = manifest.dependencies?.[pluginName]
+  assert.match(source ?? '', /^link:/)
+  assert.equal(resolve(profile, source.slice('link:'.length)), root)
   await writeFile(patch, savedSetting)
   assert.match(dump('--dump-config'), /busyEnterBehavior: steer/)
 

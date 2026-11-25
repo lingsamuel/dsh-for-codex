@@ -8,11 +8,37 @@ import { acpAgentMetadata, readAcpAgents } from './acp-configuration.mjs'
 export const name = pkg.name
 export const inject = ['connection', 'loader', 'attachments']
 
+// 原生插件页连续读取清单、组合包和运行条目。短时间复用静态展示信息，保留实时的安装和运行状态。
+function cachePluginMetadata(ctx) {
+  const packages = ctx.get('pluginPackages')
+  if (!packages) return
+  const read = packages.metaOf
+  const cache = new Map()
+  let resolution = packages.resolution
+  let expiresAt = 0
+  const cached = (specifier, base) => {
+    const now = performance.now()
+    if (now >= expiresAt || resolution !== packages.resolution) {
+      cache.clear()
+      resolution = packages.resolution
+      expiresAt = now + 1_000
+    }
+    const key = JSON.stringify([specifier, base])
+    if (!cache.has(key)) cache.set(key, read.call(packages, specifier, base))
+    return cache.get(key)
+  }
+  ctx.effect(() => {
+    packages.metaOf = cached
+    return () => { if (packages.metaOf === cached) packages.metaOf = read }
+  })
+}
+
 export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
   const owner = new AbortController()
   const profile = ctx.get('profileContext')
   ctx.effect(() => () => owner.abort())
   const state = sharedWeb && await openWebModes(profile)
+  if (!state) cachePluginMetadata(ctx)
   if (state) {
     const agents = readAcpAgents(acpAgents, message => ctx.logger.warn(message))
     ctx.effect(() => ctx.connection.fetch.register(createWebModeRoute(state)))

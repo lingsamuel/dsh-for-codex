@@ -34,6 +34,8 @@ Host 入口处理插件生命周期、现有模式和同源路由注册。Codex 
 
 极简配置沿用官方插件管理页面、客户端热更新、远程设备配对、快捷键设置、文本引用、消息凭据遮罩和右侧栏交互式终端。网页侧栏的「插件」管理当前 DSH Profile。网页设置里的「Codex 插件」调用 Codex App Server。Codex 的自动化任务由随包装配的 `dsh-schedule-for-codex` 提供。
 
+源码启动器把仓库链接登记为开发 Profile 的本地依赖，让原生插件页也能列出 `dsh-for-codex`。旧 Profile 继续从原有补丁加载设置。极简 Host 在插件页连续的清单查询之间短暂复用包的展示元数据，插件安装和运行状态仍由 DSH 实时读取。
+
 `dsh-for-codex-<版本>.tgz` 指向 `./profile/web-mode.yml`。这份补丁只加载 `dsh-for-codex`，并设置 `sharedWeb: true`。两种配置均使用 `dsh-for-codex` 作为插件条目 ID，插件详情页按 npm 包名挂载 Web 模式设置。插件在已有 Web 实例中挂载 Codex API 和入口控制。共存时由客户端启动图为每个页面选择会话与工作区控制器，并把解析后的模式固定在页面 URL。Web 的状态和认证服务由两种入口共享。Codex 的上传路由和工作区文件作用域分别标明来源，原生 DSH 会话继续走原来的文件服务。
 
 Codex 页的客户端启动图跳过依赖 DSH 原生会话的反馈、后台任务、技能、自动化和 Forge 面板插件，并挂载面向 Codex 会话的自动化任务界面。会话标题栏沿用 DSH 的菜单与 Markdown 复制反馈，复制和下载从同一 Codex 导出接口读取完整历史。DSH 页使用官方 ZIP 日志导出。

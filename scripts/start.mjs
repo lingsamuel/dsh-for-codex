@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import pkg from '../package.json' with { type: 'json' }
 
@@ -17,8 +17,7 @@ const options = delimiter === -1 ? argv : argv.slice(0, delimiter)
 const fresh = options.includes('--fresh-profile')
 const dshArgs = [...options.filter(arg => arg !== '--fresh-profile'), ...argv.slice(options.length)]
 
-async function legacyProfilePatch(home, profile, manifest) {
-  const { dsh } = JSON.parse(await readFile(manifest, 'utf8'))
+async function legacyProfilePatch(home, profile, { dsh }) {
   if (dsh?.profile?.bundles?.includes(pluginName)) return
   const { composeEntries, loadOptionalPatches, loadOverlayPatches } = await import('@deepseek-ai/dsh-app-boot')
   const layers = [join(profile, 'cordis.patch.yml'), join(home, 'cordis.patch.yml')]
@@ -63,23 +62,30 @@ async function prepareProfile(home) {
   }
 
   const manifest = join(profile, 'package.json')
-  if (existsSync(manifest)) return legacyProfilePatch(home, profile, manifest)
+  const { readProfileManifest } = await import('@deepseek-ai/dsh-app-boot')
+  if (existsSync(manifest)) {
+    const saved = readProfileManifest('dsh', profile)
+    if (Object.hasOwn(saved.dependencies ?? {}, pluginName)) return legacyProfilePatch(home, profile, saved)
+  }
 
-  // 组合包提供插件默认配置，DSH 的用户补丁可独立保存。先写完整清单再创建链接，避免并发启动读到半份文件。
-  const staging = await mkdtemp(join(profile, '.initialize-'))
-  try {
-    const source = join(staging, 'package.json')
-    await writeFile(source, JSON.stringify({
+  const sourceDependency = `link:${relative(profile, root).split(sep).join('/')}`
+  const [{ withFileLock }, { saveManifest }] = await Promise.all([
+    import('@deepseek-ai/dsh-atomic-write'), import('@deepseek-ai/dsh-plugin-manager/operations'),
+  ])
+  // 插件页只列出清单登记的依赖。与 DSH 插件管理操作共用写锁，保留并发安装写入的依赖。
+  const registered = await withFileLock(manifest, async () => {
+    const saved = existsSync(manifest) ? readProfileManifest('dsh', profile) : {
       name: `${pluginName.split('/').at(-1)}-profile`,
       private: true,
       dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', pluginName] } },
-    }, null, 2) + '\n')
-    await link(source, manifest).catch(error => {
-      if (error.code !== 'EEXIST') throw error
-    })
-  } finally {
-    await rm(staging, { recursive: true, force: true })
-  }
+    }
+    if (!Object.hasOwn(saved.dependencies ?? {}, pluginName)) {
+      saved.dependencies = { ...saved.dependencies, [pluginName]: sourceDependency }
+      await saveManifest(profile, saved)
+    }
+    return saved
+  })
+  return legacyProfilePatch(home, profile, registered)
 }
 
 await mkdir(runtime, { recursive: true })
