@@ -23,9 +23,15 @@ function titleMessage(item) {
   return text ? [{ id: item.id, clientId: item.clientId, text }] : []
 }
 
+function hasTitleText(text) {
+  return [...text.replace(/[\s\p{P}]/gu, '')].length > 10
+}
+
 /** 摘要只有首条用户消息。网页插话所在的轮次按原生页读取正文，其余轮次沿用摘要。 */
-export async function readTitleContext(request, threadId, steeredTurns) {
-  const { data } = await readThreadTurns(request, { threadId, limit: recentTurns, sortDirection: 'desc', itemsView: 'summary' })
+export async function readTitleContext(request, threadId, steeredTurns, cursor) {
+  const { data, nextCursor } = await readThreadTurns(request, {
+    threadId, limit: recentTurns, sortDirection: 'desc', itemsView: 'summary', ...(cursor != null && { cursor }),
+  })
   const context = []
   for (const { id, status, items } of data) {
     const messages = []
@@ -39,7 +45,26 @@ export async function readTitleContext(request, threadId, steeredTurns) {
     } else messages.push(...items.flatMap(titleMessage))
     context.push({ id, status, messages })
   }
-  return context
+  return { data: context, nextCursor }
+}
+
+/** 短句仍参与触发计数。拟标题时逐条过滤，向前补足有实质正文的轮次。 */
+export async function readTitleEvidence(request, threadId, steeredTurns, head) {
+  const pages = iterateCodexPages(cursor => cursor == null ? head : readTitleContext(request, threadId, steeredTurns, cursor))
+  const turns = []
+  for await (const { data } of pages) {
+    for (const turn of data) {
+      const messages = turn.messages.filter(message => hasTitleText(message.text))
+      if (messages.length) turns.push(messages)
+      if (turns.length === recentTurns) break
+    }
+    if (turns.length === recentTurns) break
+  }
+  const messages = turns.reverse().flat().slice(-12)
+  const first = await readFirstTitleMessage(request, threadId)
+  const openingTask = first && hasTitleText(first.text) && !questionReplies(first.item.content)
+    && !messages.some(message => message.id === first.item.id) ? first.text : undefined
+  return { openingTask, userMessages: messages.map(message => message.text) }
 }
 
 /** 只跟踪 DSH 已提交的原生标识，所有会话共享一个旁路连接。 */
@@ -107,7 +132,8 @@ export function createThreadTitleUpdates(socketPath, signal, checkTitle) {
     if (thread.archived || thread.ephemeral || thread.canAcceptDirectInput === false) { forget(job); return }
     if (thread.status?.type !== 'idle') return
     const steeredTurns = new Set(job.steeredTurns)
-    const context = await readTitleContext(request, job.id, steeredTurns)
+    const head = await readTitleContext(request, job.id, steeredTurns)
+    const context = head.data
     job.failures = 0
     if (context[0]?.status === 'inProgress') {
       const deadline = job.projectionDeadline ??= performance.now() + 1_000
@@ -154,8 +180,8 @@ export function createThreadTitleUpdates(socketPath, signal, checkTitle) {
     for (const id of job.rounds.keys()) job.checked.add(id)
     if (job.checked.size > recentTurns) job.checked = new Set([...job.checked].slice(-recentTurns))
     job.rounds.clear()
-    if (anchor && [...text.replace(/[\s\p{P}]/gu, '')].length > 10) {
-      await checkTitle(thread, context, steeredTurns, anchor, signal)
+    if (anchor && hasTitleText(text)) {
+      await checkTitle(thread, head, steeredTurns, anchor, signal)
     }
   }
 

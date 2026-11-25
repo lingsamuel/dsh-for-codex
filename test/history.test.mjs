@@ -1037,8 +1037,11 @@ async function titleFixture(t, { initialItem, modelResult = 'success', waitForMo
         return { error: { code: -32601, message: 'list_turns is not supported yet' } }
       }
       const ordered = sortDirection === 'desc' ? turns.toReversed() : turns
-      return turn ? { result: { data: ordered.slice(0, limit).map(item => ({ ...item,
-        items: itemsView === 'summary' ? item.items.slice(0, 1) : item.items })), nextCursor: null } }
+      const start = Number(cursor ?? 0)
+      const end = start + limit
+      return turn ? { result: { data: ordered.slice(start, end).map(item => ({ ...item,
+        items: itemsView === 'summary' ? item.items.slice(0, 1) : item.items })),
+      nextCursor: end < ordered.length ? String(end) : null } }
         : { error: { code: -32600, message: 'thread/turns/list is unavailable before first user message' } }
     },
     'thread/items/list': ({ turnId, sortDirection }) => {
@@ -1301,7 +1304,7 @@ test('后续标题只按网页已结束轮次计数，两轮短输入跳过模�
   const input = requests.at(-1).params.input[0].text
   assert.match(input, /检查网页标题/)
   assert.match(input, /换个任务/)
-  assert.match(input, /打包/)
+  assert.doesNotMatch(input, /打包/)
   assert.equal((await postCodex(title.get, 'title-settings', { restoreManualOnFork: false })).status, 200)
   assert.equal((await title.fork('turn-6')).name, '检查网页标题')
   assert.equal((await title.fork('turn-7')).name, '排查会话队列')
@@ -1312,6 +1315,36 @@ test('后续标题只按网页已结束轮次计数，两轮短输入跳过模�
   assert.deepEqual(history.titleUpdates, [{
     turnId: 'turn-7', outcome: 'renamed', oldTitle: '检查网页标题', newTitle: '排查会话队列',
   }])
+})
+
+test('后续拟标题用开场任务和六轮实质正文，短句不挤占历史窗口', async t => {
+  const title = await titleFixture(t, { followTitle: null })
+  assert.equal((await postCodex(title.get, 'title-settings', { follow: true })).status, 200)
+  const openingTask = '按计划实现会话聚合并完成前两个阶段的验收'
+  const first = title.wait('title-saved')
+  assert.equal((await title.send('opening', [{ type: 'text', text: openingTask }])).status, 200)
+  await first
+  title.finish()
+
+  title.fromCli('这轮详细讨论了一个更早的备选实现思路')
+  const milestones = Array.from({ length: 5 }, (_, index) => `按聚合计划验收第 ${index + 1} 项会话切换与续聊能力`)
+  for (const message of milestones) {
+    title.fromCli(message)
+    title.fromCli('接着做。')
+  }
+  assert.equal((await title.send('continue', [{ type: 'text', text: '继续！' }])).status, 200)
+  title.finish()
+  await delay(260)
+  const started = title.wait('title-started')
+  const troubleshooting = '启动当前构建时提示插件加载失败，检查一下原因'
+  assert.equal((await title.send('debug', [{ type: 'text', text: troubleshooting }])).status, 200)
+  title.finish()
+
+  const [request] = await started
+  const payload = JSON.parse(request.input[0].text.split('\n\n').at(-1))
+  assert.deepEqual(payload, {
+    currentTitle: '检查网页标题', openingTask, userMessages: [...milestones, troubleshooting],
+  })
 })
 
 test('从旧回复分叉时恢复手动改名前的标题，并按分叉保留的轮次再次恢复', async t => {
