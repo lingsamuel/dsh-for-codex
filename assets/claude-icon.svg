@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">Claude on DSH</title>
+  <style>
+    :root { color: #15171c; }
+    @media (prefers-color-scheme: dark) {
+      :root { color: #f0f0f3; }
+    }
+  </style>
+  <g transform="translate(1 1)" fill="currentColor">
+    <path d="M11.6 3.02 12.17 12.2 15.35 20.56M5.2 5.56l6.97 6.64 7.71 4.33M2.94 12.72l9.23-.52 8.77-2.43M6.25 19.36l5.92-7.16 5.89-7.04"
+      fill="none" stroke="currentColor" stroke-width="2.27" stroke-linecap="round" stroke-linejoin="round" />
+  </g>
+</svg>
