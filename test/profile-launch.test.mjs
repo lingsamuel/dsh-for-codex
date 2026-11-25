@@ -83,6 +83,37 @@ test('默认启动保留旧 Profile 的配置和已保存的网页设置', { ski
   ])
 })
 
+test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: process.platform === 'win32' }, async t => {
+  const { root, profile, patch, dump } = await fixture(t)
+  const oldPluginName = 'dsh-chatgpt'
+  const manifest = join(profile, 'package.json')
+  const previousManifest = JSON.stringify({ name: 'dsh-chatgpt-profile',
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+  })
+  const defaults = parseEntryYaml(await readFile(join(root, 'profile', 'cordis.patch.yml'), 'utf8'))
+  const previousPatch = stringifyEntryYaml(defaults.map(layer => layer.insert ? {
+    ...layer, insert: layer.insert.map(entry => entry.id === pluginName
+      ? { ...entry, id: oldPluginName, name: oldPluginName } : entry),
+  } : layer)) + `- id: ${oldPluginName}\n  config:\n    sharedWeb: false\n` + savedSetting
+  await mkdir(profile, { recursive: true })
+  await writeFile(manifest, previousManifest)
+  await writeFile(patch, previousPatch)
+
+  const effective = parseEntryYaml(dump('--dump-config'))
+  assert.equal(effective.find(entry => entry.id === oldPluginName).disabled, true)
+  assert.deepEqual(effective.filter(entry => entry.name === pluginName && entry.disabled !== true), [
+    { id: pluginName, name: pluginName, config: { sharedWeb: false } },
+  ])
+  assert.equal(effective.find(entry => entry.id === 'ui-conversation').config.busyEnterBehavior, 'steer')
+  assert.equal(await readFile(patch, 'utf8'), previousPatch)
+  assert.equal(await readFile(manifest, 'utf8'), previousManifest)
+
+  await writeFile(patch, previousPatch + stringifyEntryYaml([{ insert: [{ id: pluginName, name: pluginName }] }]))
+  const upgraded = parseEntryYaml(dump('--dump-config'))
+  assert.equal(upgraded.find(entry => entry.id === oldPluginName).disabled, true)
+  assert.equal(upgraded.filter(entry => entry.name === pluginName && entry.disabled !== true).length, 1)
+})
+
 test('临时 Profile 加载插件默认配置，并在进程退出后清理', { skip: process.platform === 'win32' }, async t => {
   const { runtime, patch, dump } = await fixture(t)
   assert.equal(parseEntryYaml(dump('--dump-default-config')).find(entry => entry.id === pluginName)?.name, pluginName)

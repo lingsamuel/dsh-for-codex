@@ -9,6 +9,7 @@ import pkg from '../package.json' with { type: 'json' }
 const root = fileURLToPath(new URL('../', import.meta.url))
 const runtime = join(root, '.runtime')
 const pluginName = pkg.name
+const previousPluginName = 'dsh-chatgpt'
 const profileName = 'codex'
 const argv = process.argv.slice(2)
 const delimiter = argv.indexOf('--')
@@ -23,7 +24,11 @@ async function legacyProfilePatch(home, profile, manifest) {
   const layers = [join(profile, 'cordis.patch.yml'), join(home, 'cordis.patch.yml')]
     .map(path => loadOptionalPatches('dsh', path) ?? [])
   const entries = composeEntries(layers)
-  if (!entries.some(entry => entry.name === pluginName)) return
+  const current = entries.filter(entry => entry.name === pluginName)
+  const previous = entries.filter(entry => entry.name === previousPluginName)
+  if (!current.length && !previous.length) return
+  // Cordis 把覆盖中的 name 视为校验条件。停用旧条目，用正确的模块名重新装配同一份配置。
+  const compatibility = previous.map(({ id }) => ({ id, disabled: true }))
   const defaults = composeEntries([loadOverlayPatches('dsh', join(root, 'profile', 'cordis.patch.yml'))])
   const webEntryIds = new Set([
     'ui-goal', 'ui-sidebar-files', 'ui-file-actions', 'client-hmr', 'plugin-inventory',
@@ -32,13 +37,17 @@ async function legacyProfilePatch(home, profile, manifest) {
   ])
   const configured = new Set(entries.map(entry => entry.id))
   const missing = defaults.filter(entry => webEntryIds.has(entry.id) && !configured.has(entry.id))
-  if (!missing.length) return
   // 命令行补丁最后加载。先用 DSH 的合成器处理原来找不到目标的用户覆盖项。
   const missingIds = new Set(missing.map(entry => entry.id))
-  const insert = composeEntries([[{ insert: missing }], ...layers]).filter(entry => missingIds.has(entry.id))
+  const insert = missing.length
+    ? composeEntries([[{ insert: missing }], ...layers]).filter(entry => missingIds.has(entry.id)) : []
+  const oldEntry = previous.find(entry => entry.disabled !== true) ?? previous[0]
+  if (!current.length && oldEntry) insert.push({ ...oldEntry, id: pluginName, name: pluginName })
+  if (insert.length) compatibility.push({ insert })
+  if (!compatibility.length) return
   const { stringifyEntryYaml } = await import('@deepseek-ai/cordis-plugin-include')
   const path = join(runtime, 'legacy-profile.patch.yml')
-  await writeFile(path, stringifyEntryYaml([{ insert }]))
+  await writeFile(path, stringifyEntryYaml(compatibility))
   return path
 }
 
