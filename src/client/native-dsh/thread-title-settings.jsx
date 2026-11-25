@@ -55,20 +55,24 @@ const optionId = selection => selection ? JSON.stringify([selection.provider, se
 
 function ThreadTitleSettings({ t, useTitleSettings, useModelCatalog, useDshTitleCatalog, load, loadModelCatalog, loadDshTitleCatalog, save }) {
   const id = useId()
-  const { value: settings, error: loadError, saving } = useTitleSettings(state => state)
+  const { value: settings, error: loadError } = useTitleSettings(state => state)
   const { value: catalog, error: catalogError } = useModelCatalog(state => state)
   const { value: dshCatalog, error: dshCatalogError } = useDshTitleCatalog(state => state)
   const useDsh = settings?.useDshTitleService === true
   const [saveError, setSaveError] = useState('')
+  const [pending, setPending] = useState({})
   useEffect(() => { if (useDsh) void loadDshTitleCatalog() }, [useDsh, loadDshTitleCatalog])
 
-  async function apply(patch) {
-    if (!settings || saving) return
+  async function apply(field, value) {
+    if (!settings || pending[field]) return
+    setPending(previous => ({ ...previous, [field]: true }))
     setSaveError('')
     try {
-      await save(patch)
+      await save({ [field]: value })
     } catch (error) {
       setSaveError(error.message)
+    } finally {
+      setPending(previous => ({ ...previous, [field]: false }))
     }
   }
 
@@ -119,32 +123,32 @@ function ThreadTitleSettings({ t, useTitleSettings, useModelCatalog, useDshTitle
   function select(next) {
     if (!activeCatalog || next === value) return
     if (next === defaultOption) {
-      void apply({ [modelField]: null })
+      void apply(modelField, null)
       return
     }
     const model = modelOptions.get(next)
     if (model) {
-      void apply({ [modelField]: { provider: model.provider, model: model.model } })
+      void apply(modelField, { provider: model.provider, model: model.model })
       return
     }
     const option = effortOptions.find(choice => choice.id === next)
     if (option && option.effort !== selection?.reasoningEffort) {
-      void apply({ selection: option.effort === undefined ? explicitModel : { ...explicitModel, reasoningEffort: option.effort } })
+      void apply('selection', option.effort === undefined ? explicitModel : { ...explicitModel, reasoningEffort: option.effort })
     }
   }
 
   return <>
     <PreferenceRow title={t('model')} description={<>{t('modelHelp')}<br />{t('costHelp')}</>}
       value={value} selectedLabel={settings ? (effortLabel ? `${label} · ${effortLabel}` : label) : t('loading')}
-      options={settings && activeCatalog && !saving ? options : loadingOptions} onSelect={select} />
+      options={settings && activeCatalog && !pending[modelField] ? options : loadingOptions} onSelect={select} />
     {titleSwitches.map(field => <div className={css.row} key={field}>
       <div className={css.rowText}>
         <div className={css.title}>{t(field)}</div>
         <div id={`${id}-${field}`} className={css.desc}>{t(`${field}Help`)}</div>
       </div>
       <Switch checked={settings?.[field] ?? false} label={t(field)} describedBy={`${id}-${field}`}
-        disabled={!settings || saving || (field === 'restoreManualOnFork' && !settings.restoreOnFork)}
-        onChange={value => void apply({ [field]: value })} />
+        disabled={!settings || pending[field] || (field === 'restoreManualOnFork' && !settings.restoreOnFork)}
+        onChange={value => void apply(field, value)} />
     </div>)}
     {(loadError || catalogFailed || saveError) ? <div role="alert" className={css.desc}>
       {saveError || loadError || t('catalogError')}

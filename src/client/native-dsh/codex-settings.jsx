@@ -23,6 +23,7 @@ const folds = [[codexHistorySettings, 'history'], [codexTitleSettings, 'title']]
 export function createCodexPreference(endpoint, signal) {
   const store = createSnapshotStore({ value: null, error: '', saving: false })
   let revision = 0
+  let queuedWrite
 
   function publish(value) {
     store.update(state => { state.value = value; state.error = '' })
@@ -41,10 +42,12 @@ export function createCodexPreference(endpoint, signal) {
   return {
     store, load,
     async save(write) {
-      if (store.getSnapshot().saving) return false
-      const before = revision
-      store.update(state => { state.saving = true })
-      try {
+      if (signal.aborted) return false
+      const previous = queuedWrite
+      // 多个控件可以独立编辑。请求按顺序提交，前一次失败也不阻塞后续写入。
+      const pending = Promise.resolve(previous).then(async () => {
+        if (signal.aborted) return false
+        const before = revision
         const value = await write()
         if (signal.aborted) return false
         // 写入时若收到其他标签页的更新，重新核对 Host 当前值。
@@ -54,8 +57,17 @@ export function createCodexPreference(endpoint, signal) {
           publish(value)
         }
         return true
+      })
+      const tail = pending.catch(() => {})
+      queuedWrite = tail
+      if (!previous) store.update(state => { state.saving = true })
+      try {
+        return await pending
       } finally {
-        if (!signal.aborted) store.update(state => { state.saving = false })
+        if (queuedWrite === tail) {
+          queuedWrite = undefined
+          if (!signal.aborted) store.update(state => { state.saving = false })
+        }
       }
     },
   }
