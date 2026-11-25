@@ -112,7 +112,7 @@ dsh --profile codex --no-open
 
 在仓库根目录执行以下命令。`npm start` 每次都会先构建插件，再用仓库内保存的开发配置启动 DSH，并保留已有网页设置。新建开发配置时使用 `profile/cordis.patch.yml`。
 
-如果开发 Profile 创建于包改名之前，启动器会用原 `dsh-chatgpt` 条目的配置加载当前的 `dsh-for-codex` 包。原配置文件和已保存的网页设置会保留。
+旧开发 Profile 首次启动时会自动启用 `dsh-for-codex` 组合包，并沿用已保存的网页设置。若启动器迁移了旧补丁，原件会保存在同一 Profile 的 `cordis.patch.before-codex-bundle.yml`。
 
 ```sh
 npm ci

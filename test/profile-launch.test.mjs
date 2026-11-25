@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -53,7 +53,9 @@ test('默认启动保留旧 Profile 的配置和已保存的网页设置', { ski
   const previousDefaults = parseEntryYaml(defaults).map(patch => patch.insert ? {
     insert: patch.insert.filter(entry => !omitted.has(entry.id)),
   } : patch)
-  const previousPatch = stringifyEntryYaml(previousDefaults) + savedSetting
+  const customEntry = { id: 'local-entry', name: './local.mjs', config: { label: 'local' } }
+  const previousPatch = stringifyEntryYaml([...previousDefaults, { insert: [customEntry] }])
+    + savedSetting + '- id: ui-sidebar-files\n  disabled: true\n'
   await mkdir(profile, { recursive: true })
   await writeFile(manifest, previousManifest)
   await writeFile(patch, previousPatch)
@@ -63,28 +65,31 @@ test('默认启动保留旧 Profile 的配置和已保存的网页设置', { ski
   assert.match(config, /name: ['"]?@deepseek-ai\/dsh-client-ui-goal/)
   assert.deepEqual(parseEntryYaml(config).find(entry => entry.id === fileActions.id), fileActions)
   assert.deepEqual(parseEntryYaml(config).find(entry => entry.id === 'ui-sidebar-files'), {
-    id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files',
+    id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files', disabled: true,
   })
   const effective = parseEntryYaml(config)
   for (const id of restoredWebEntries) {
     assert.equal(effective.filter(entry => entry.id === id && entry.disabled !== true).length, 1, id)
   }
-  assert.equal(await readFile(patch, 'utf8'), previousPatch)
   const registered = JSON.parse(await readFile(manifest, 'utf8'))
   const source = registered.dependencies?.[pluginName]
   assert.match(source ?? '', /^link:/)
   assert.equal(resolve(profile, source.slice('link:'.length)), root)
-  assert.deepEqual(registered, { ...JSON.parse(previousManifest), dependencies: { [pluginName]: source } })
-  const disabledFiles = '- id: ui-sidebar-files\n  disabled: true\n'
-  await writeFile(patch, previousPatch + disabledFiles)
-  const disabled = parseEntryYaml(dump('--dump-config')).find(entry => entry.id === 'ui-sidebar-files')
-  assert.deepEqual(disabled, { id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files', disabled: true })
-  await writeFile(patch, defaults + savedSetting + disabledFiles)
-  const overridden = parseEntryYaml(dump('--dump-config'))
-  assert.equal(overridden.filter(entry => entry.id === 'ui-goal').length, 1)
-  assert.deepEqual(overridden.filter(entry => entry.id === 'ui-sidebar-files'), [
-    { id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files', disabled: true },
+  assert.equal(registered.description, JSON.parse(previousManifest).description)
+  assert.deepEqual(registered.dsh.profile.bundles, ['@deepseek-ai/dsh-base', pluginName])
+  const backup = join(profile, 'cordis.patch.before-codex-bundle.yml')
+  assert.equal(await readFile(backup, 'utf8'), previousPatch)
+  const migrated = await readFile(patch, 'utf8')
+  assert.deepEqual(parseEntryYaml(migrated).find(layer => layer.insert)?.insert, [customEntry])
+
+  // 模拟写入迁移补丁后、登记组合包前中断，下一次启动可继续完成迁移。
+  await rename(backup, backup + '.pending')
+  await writeFile(manifest, previousManifest)
+  assert.deepEqual(parseEntryYaml(dump('--dump-config')).filter(entry => entry.id === pluginName), [
+    { id: pluginName, name: pluginName },
   ])
+  assert.equal(await readFile(patch, 'utf8'), migrated)
+  assert.equal(await readFile(backup, 'utf8'), previousPatch)
 })
 
 test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: process.platform === 'win32' }, async t => {
@@ -93,7 +98,7 @@ test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: 
   const manifest = join(profile, 'package.json')
   const existingDependency = { 'another-plugin': 'link:../../another-plugin' }
   const previousManifest = JSON.stringify({ name: 'dsh-chatgpt-profile',
-    dependencies: existingDependency,
+    dependencies: { ...existingDependency, [pluginName]: 'link:../../../..' },
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
   })
   const defaults = parseEntryYaml(await readFile(join(root, 'profile', 'cordis.patch.yml'), 'utf8'))
@@ -106,24 +111,33 @@ test('开发 Profile 用改名后的源码包装配旧插件的配置', { skip: 
   await writeFile(patch, previousPatch)
 
   const effective = parseEntryYaml(dump('--dump-config'))
-  assert.equal(effective.find(entry => entry.id === oldPluginName).disabled, true)
+  assert.equal(effective.some(entry => entry.id === oldPluginName), false)
   assert.deepEqual(effective.filter(entry => entry.name === pluginName && entry.disabled !== true), [
     { id: pluginName, name: pluginName, config: { sharedWeb: false } },
   ])
   assert.equal(effective.find(entry => entry.id === 'ui-conversation').config.busyEnterBehavior, 'steer')
-  assert.equal(await readFile(patch, 'utf8'), previousPatch)
   const registered = JSON.parse(await readFile(manifest, 'utf8'))
   const source = registered.dependencies?.[pluginName]
   assert.match(source ?? '', /^link:/)
   assert.equal(resolve(profile, source.slice('link:'.length)), root)
-  assert.deepEqual(registered, {
-    ...JSON.parse(previousManifest), dependencies: { ...existingDependency, [pluginName]: source },
-  })
+  assert.deepEqual(registered.dependencies, { ...existingDependency, [pluginName]: source })
+  assert.deepEqual(registered.dsh.profile.bundles, ['@deepseek-ai/dsh-base', pluginName])
+})
 
-  await writeFile(patch, previousPatch + stringifyEntryYaml([{ insert: [{ id: pluginName, name: pluginName }] }]))
-  const upgraded = parseEntryYaml(dump('--dump-config'))
-  assert.equal(upgraded.find(entry => entry.id === oldPluginName).disabled, true)
-  assert.equal(upgraded.filter(entry => entry.name === pluginName && entry.disabled !== true).length, 1)
+test('沿用旧启动器清单中已启用的源码组合包，并迁移条目覆盖', { skip: process.platform === 'win32' }, async t => {
+  const { profile, patch, dump } = await fixture(t)
+  await mkdir(profile, { recursive: true })
+  const manifest = join(profile, 'package.json')
+  await writeFile(manifest, JSON.stringify({
+    name: 'dsh-chatgpt-profile',
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@lingsamuel/dsh-codex'] } },
+  }))
+  await writeFile(patch, '- id: dsh-codex\n  name: "@lingsamuel/dsh-codex"\n  config:\n    sharedWeb: false\n')
+  const effective = parseEntryYaml(dump('--dump-config'))
+  assert.deepEqual(effective.filter(entry => entry.id === pluginName), [
+    { id: pluginName, name: pluginName, config: { sharedWeb: false } },
+  ])
+  assert.deepEqual(JSON.parse(await readFile(manifest, 'utf8')).dsh.profile.bundles, ['@deepseek-ai/dsh-base', pluginName])
 })
 
 test('临时 Profile 加载插件默认配置，并在进程退出后清理', { skip: process.platform === 'win32' }, async t => {
