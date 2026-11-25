@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WebSocketServer } from 'ws'
 import { readCodex } from '../src/host/app-server.mjs'
@@ -55,8 +56,8 @@ async function fakeCodex(t, methods) {
   })
   const owner = new AbortController()
   t.after(() => owner.abort())
-  const openRoutes = cacheDirectory => {
-    const routes = createHistoryRoutes(socketPath, owner.signal, cacheDirectory)
+  const openRoutes = (cacheDirectory, dshTitles) => {
+    const routes = createHistoryRoutes(socketPath, owner.signal, cacheDirectory, undefined, undefined, undefined, dshTitles)
     return (path, options) => routes.find(route => path.split('?')[0] === route.path)
       ?.fetch(new Request(`http://localhost${path}`, options)) ?? Response.json({}, { status: 404 })
   }
@@ -1002,7 +1003,7 @@ test('目录转换部分失败后重试，仅向同目录已有项目迁移余�
 
 async function titleFixture(t, { initialItem, modelResult = 'success', waitForModel, waitForClaim, provider = 'openai',
   account = 'chatgpt', luna = true, defer = false, emptyRollout = false, unindexedHistory = false,
-  followTitle = '排查会话队列', waitForFollow, loseSteerReceipt = false, lunaEfforts = ['low', 'medium'] } = {}) {
+  followTitle = '排查会话队列', waitForFollow, loseSteerReceipt = false, lunaEfforts = ['low', 'medium'], dshTitles } = {}) {
   const thread = { id: 'main', cwd: '/workspace', historyMode: 'paginated', status: { type: 'idle' },
     model: 'main-model', modelProvider: provider, preview: initialItem ? '旧消息' : '' }
   const text = { type: 'text', text: '请检查网页标题逻辑', text_elements: [] }
@@ -1140,7 +1141,7 @@ async function titleFixture(t, { initialItem, modelResult = 'success', waitForMo
     fixture.broadcast({ method: 'thread/status/changed', params: { threadId: thread.id, status: thread.status } })
   }
   const profile = join(fixture.directory, 'profile')
-  const get = fixture.openRoutes(profile)
+  const get = fixture.openRoutes(profile, dshTitles)
   const post = (fields, route = 'conversation-action') => get(`/api/codex/${route}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ threadId: thread.id, ...fields }),
   })
@@ -1347,6 +1348,105 @@ test('后续拟标题用开场任务和六轮实质正文，短句不挤占历�
   })
 })
 
+test('DSH 目录的模型使用官方拟标题提供方，沿用 Codex 标题历史与保护', async t => {
+  const { createDshTitleProvider } = await import('../src/host/dsh-thread-title-provider.mjs')
+  const ctx = new Context()
+  const routes = []
+  const requests = []
+  const provider = 'deepseek-official'
+  const model = 'deepseek-flash'
+  let modelAvailable = true
+  const initialName = '推进会话聚合计划'
+  const nextName = '验收会话队列恢复'
+  ctx.provide('sessions', {})
+  ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider, model, reasoningEffort: 'low' }) })
+  const native = { register() { assert.fail('隔离的提供方不应注册到原生 DSH 标题服务') } }
+  ctx.provide('sessionTitle', native)
+  ctx.provide('llm', {
+    listProviders: () => [{ id: provider, name: 'DeepSeek API' }],
+    listModels: async () => modelAvailable ? [{ id: model, name: 'DeepSeek Flash', inputModalities: ['text'] }] : [],
+    async prepareCall({ provider, model, ...controls }, _signal, configure) {
+      routes.push({ provider, model })
+      const config = configure(controls, { reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] } })
+      return { config: { provider, model, ...config }, async *stream(options) {
+        requests.push(options)
+        if (requests.length === 2) {
+          const pending = await (await title.get('/api/codex/turns?threadId=main&opening=1')).json()
+          assert.deepEqual(pending.titleUpdates, [{ turnId: 'turn-3', outcome: 'pending' }])
+        }
+        yield { type: 'text-delta', index: 0, text: requests.length === 1 ? initialName : nextName }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    },
+  })
+  const dshTitles = createDshTitleProvider(ctx)
+  const title = await titleFixture(t, { dshTitles })
+  const listed = await (await title.get('/api/codex/title-models')).json()
+  assert.deepEqual(listed.groups, [{ id: provider, name: 'DeepSeek API', models: [{ id: model, name: 'DeepSeek Flash' }] }])
+  assert.deepEqual(listed.default, { provider, model })
+  assert.equal((await (await title.get('/api/codex/title-settings')).json()).useDshTitleService, false)
+  const selection = { provider: 'custom', model: 'title-only-model', reasoningEffort: 'medium' }
+  const settings = await postCodex(title.get, 'title-settings', { selection, useDshTitleService: true, follow: true, showHistory: true })
+  assert.equal(settings.status, 200)
+  const saved = await settings.json()
+  assert.equal(saved.useDshTitleService, true)
+  assert.deepEqual(saved.selection, selection)
+  const first = title.wait('title-saved')
+  assert.equal((await title.send('opening', [{ type: 'text', text: '推进 DSH 会话聚合的实现和验收工作' }])).status, 200)
+  assert.deepEqual(await first, [initialName])
+  title.finish()
+  const dshSelection = { provider, model }
+  assert.equal((await postCodex(title.get, 'title-settings', { dshSelection })).status, 200)
+
+  async function send(id, text) {
+    assert.equal((await title.send(id, [{ type: 'text', text }])).status, 200)
+    title.finish()
+  }
+  await send('continue', '继续。')
+  await delay(260)
+  const next = title.wait('title-saved')
+  const newTask = '把主任务切换到验收会话队列的恢复流程'
+  await send('queue', newTask)
+  assert.deepEqual(await next, [nextName])
+  const payload = JSON.parse(requests[1].messages[0].content[0].text.split('\n').at(-1))
+  assert.equal(payload.currentTitle, initialName)
+  assert.deepEqual(payload.messages.map(({ text }) => text), ['推进 DSH 会话聚合的实现和验收工作', newTask])
+  assert.deepEqual(routes, [{ provider, model }, { provider, model }])
+  assert.deepEqual(requests.map(request => request.reasoningEffort), ['off', 'off'])
+  assert.equal(title.inferenceCount(), 0)
+  assert.equal(ctx.get('sessionTitle'), native)
+
+  const switchedOff = await (await postCodex(title.get, 'title-settings', { useDshTitleService: false })).json()
+  assert.equal(switchedOff.useDshTitleService, false)
+  assert.deepEqual(switchedOff.selection, selection)
+  assert.deepEqual(switchedOff.dshSelection, dshSelection)
+  await send('native1', '重新核对队列恢复流程能否保留所有消息')
+  await delay(260)
+  const codex = title.wait('title-started')
+  await send('native2', '接下来验证断开连接后再次读取历史记录')
+  const [request] = await codex
+  assert.equal(request.effort, 'medium')
+  assert.equal(title.inferenceCount(), 1)
+  assert.equal(requests.length, 2)
+
+  const switchedOn = await (await postCodex(title.get, 'title-settings', { useDshTitleService: true })).json()
+  assert.deepEqual(switchedOn.dshSelection, dshSelection)
+  modelAvailable = false
+  await send('missing1', '复核新模型目录中没有已保存模型的情况')
+  await delay(260)
+  await send('missing2', '确认模型移除后仍会保留已经生成的标题')
+  await delay(260)
+  assert.equal(requests.length, 2)
+  modelAvailable = true
+  assert.equal((await title.post({ action: 'rename', name: '手动标题' }, 'thread-action')).status, 200)
+  await send('manual1', '请求复核持久化队列过期后的恢复路径')
+  await delay(260)
+  await send('manual2', '验证重新打开会话时的同步过程和恢复结果')
+  await delay(260)
+  assert.equal(requests.length, 2)
+  assert.equal(title.thread.name, '手动标题')
+})
+
 test('从旧回复分叉时恢复手动改名前的标题，并按分叉保留的轮次再次恢复', async t => {
   const title = await titleFixture(t)
   title.thread.name = '会话初始标题'
@@ -1439,7 +1539,8 @@ test('拟标题模型、强度和开关保存到 Profile，换模型时清除强
   assert.equal(model.status, 200)
   assert.equal(follow.status, 200)
   const reopened = fixture.openRoutes(directory)
-  const expected = { selection, follow: true, showHistory: false, restoreOnFork: true, restoreManualOnFork: true }
+  const expected = { selection, dshSelection: null, useDshTitleService: false,
+    follow: true, showHistory: false, restoreOnFork: true, restoreManualOnFork: true }
   assert.deepEqual(await (await reopened('/api/codex/title-settings')).json(), expected)
   const next = { provider: 'custom', model: 'no-effort-model' }
   assert.equal((await postCodex(reopened, 'title-settings', { selection: { ...next, reasoningEffort: 'high' } })).status, 400)

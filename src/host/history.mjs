@@ -69,7 +69,7 @@ async function readThreadTerminals(request, threadId, status) {
 
 /** 将 Codex 浏览与会话管理入口注册在 DSH 的受保护 API 下。 */
 export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, ownerSignal, cacheDirectory, attachmentStore,
-  submit = createThreadSubmissionQueue(), onDraftAccepted) {
+  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles) {
   const readCatalog = createCatalogReader(socketPath, ownerSignal, cacheDirectory)
   const questions = createQuestionBridge(socketPath, ownerSignal)
   const steers = createQueuedSteers()
@@ -79,7 +79,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const permissions = createPermissionActions(socketPath, ownerSignal,
     cacheDirectory && join(cacheDirectory, 'web-permissions.json'), submit)
   const modelDefault = createDefaultPreference(cacheDirectory && join(cacheDirectory, 'web-model-default.json'), 'selection')
-  const titles = createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory)
+  const titles = createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory, dshTitles)
   const historyPreferences = createHistoryPreferences(cacheDirectory)
   const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, modelDefault.get, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
@@ -112,6 +112,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     permissions.actionRoute,
     createModelDefaultRoute(socketPath, ownerSignal, modelDefault),
     titles.route,
+    titles.modelsRoute,
     historyPreferences.route,
     createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles),
     createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst),

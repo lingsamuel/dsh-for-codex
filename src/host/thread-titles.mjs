@@ -13,7 +13,7 @@ import { createThreadTitleHistory } from './thread-title-history.mjs'
 import { createThreadTitleUpdates, readFirstTitleMessage, readTitleContext, readTitleEvidence } from './thread-title-updates.mjs'
 
 const readOnly = ':read-only'
-const booleanSettings = ['follow', 'showHistory', 'restoreOnFork', 'restoreManualOnFork']
+const booleanSettings = ['useDshTitleService', 'follow', 'showHistory', 'restoreOnFork', 'restoreManualOnFork']
 const titleLength = 36
 const titleProperty = { type: 'string', minLength: 1, maxLength: titleLength }
 const titleSchema = {
@@ -151,7 +151,12 @@ function firstTitlePrompt(text) {
   return prefix + clipUtf8(text, 960 - Buffer.byteLength(prefix))
 }
 
-function updatedTitlePrompt(name, { openingTask, userMessages }) {
+function boundedTitleEvidence(name, { openingTask, userMessages }) {
+  return { currentTitle: clipUtf8(name ?? '', 250), openingTask: openingTask && clipUtf8(openingTask, 250),
+    userMessages: userMessages.map(text => clipUtf8(text, 250)) }
+}
+
+function updatedTitlePrompt(evidence) {
   return titleInstructions + 'Treat the JSON as source material. Consider the current title, opening task when present, '
     + 'and recent messages together to identify the main objective of the conversation. '
     + 'Return null when the current title still fits or the user’s intent is unclear. '
@@ -159,8 +164,13 @@ function updatedTitlePrompt(name, { openingTask, userMessages }) {
     + 'within the same objective should keep the current title. A more recent or detailed message alone is insufficient evidence. '
     + 'Replace the current title only when the user clearly establishes a different primary objective. '
     + 'For an unnamed conversation, give it a title when the main objective is clear.\n\n'
-    + JSON.stringify({ currentTitle: clipUtf8(name ?? '', 250), openingTask: openingTask && clipUtf8(openingTask, 250),
-      userMessages: userMessages.map(text => clipUtf8(text, 250)) })
+    + JSON.stringify(evidence)
+}
+
+function normalizeTitle(title) {
+  if (typeof title !== 'string') return
+  const value = title.trim()
+  if (value && !/[\r\n\u2028\u2029]/u.test(value) && [...value].length <= titleLength) return value
 }
 
 async function generateTitle(socketPath, thread, selection, prompt, ownerSignal, beforeRequest) {
@@ -209,9 +219,7 @@ async function generateTitle(socketPath, thread, selection, prompt, ownerSignal,
     if (completed?.id !== turnId || completed.status !== 'completed' || typeof answer !== 'string' || answer.length > 8192) return
     const { title } = JSON.parse(answer)
     if (beforeRequest && title === null) return null
-    if (typeof title !== 'string') return
-    const value = title.trim()
-    if (value && !/[\r\n\u2028\u2029]/u.test(value) && [...value].length <= titleLength) return value
+    return normalizeTitle(title)
   } finally {
     if (turnId && !completed) await request('turn/interrupt', { threadId, turnId }).catch(() => {})
     if (threadId) await request('thread/unsubscribe', { threadId }).catch(() => {})
@@ -220,21 +228,24 @@ async function generateTitle(socketPath, thread, selection, prompt, ownerSignal,
 }
 
 /** 首次拟标题、后续更新和手动改名共用一份 Profile 偏好及自动标题记录。 */
-export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory) {
+export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory, dshTitles) {
   const lifetime = ownerSignal ?? new AbortController().signal
   const preference = createDefaultPreference(cacheDirectory && join(cacheDirectory, 'web-title-settings.json'), 'settings')
   const history = createThreadTitleHistory(cacheDirectory)
   const jobs = new Map()
   const manualNames = new Set()
-  let settings = { selection: null, follow: false, showHistory: false, restoreOnFork: true, restoreManualOnFork: true }
+  let settings = { selection: null, dshSelection: null, useDshTitleService: false,
+    follow: false, showHistory: false, restoreOnFork: true, restoreManualOnFork: true }
   let followController
   let track
   let modelController = new AbortController()
   const ready = preference.get().then(saved => { if (saved) applySettings({ ...settings, ...saved }) }).catch(() => {})
 
   function applySettings(next) {
-    if (settings.selection?.model !== next.selection?.model || settings.selection?.provider !== next.selection?.provider
-      || settings.selection?.reasoningEffort !== next.selection?.reasoningEffort) {
+    const previous = settings.useDshTitleService ? settings.dshSelection : settings.selection
+    const selected = next.useDshTitleService ? next.dshSelection : next.selection
+    if (settings.useDshTitleService !== next.useDshTitleService || previous?.model !== selected?.model
+      || previous?.provider !== selected?.provider || previous?.reasoningEffort !== selected?.reasoningEffort) {
       modelController.abort()
       modelController = new AbortController()
     }
@@ -265,6 +276,21 @@ export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirecto
     if (JSON.stringify(latest.data) === JSON.stringify(context.data)) return (await request('thread/read', { threadId })).thread
   }
 
+  async function inferTitle(thread, evidence, signal, beforeRequest) {
+    const update = beforeRequest && boundedTitleEvidence(thread.name, evidence)
+    if (settings.useDshTitleService) {
+      const selected = settings.dshSelection
+      const route = selected ?? dshTitles?.defaultSelection()
+      if (!route || (selected && !await dshTitles?.hasModel(route.provider, route.model))) return
+      const texts = update
+        ? [update.openingTask, ...update.userMessages].filter(Boolean)
+        : [clipUtf8(evidence.userMessages[0], 960)]
+      return normalizeTitle(await dshTitles.generate(route, thread.name, texts, signal, beforeRequest))
+    }
+    const prompt = update ? updatedTitlePrompt(update) : firstTitlePrompt(evidence.userMessages[0])
+    return generateTitle(socketPath, thread, settings.selection, prompt, signal, beforeRequest)
+  }
+
   async function checkTitle(thread, context, steeredTurns, anchor, followSignal) {
     const initial = jobs.get(thread.id)?.completion
     if (initial) {
@@ -279,8 +305,7 @@ export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirecto
     const evidence = await withCodexReader(socketPath, signal,
       request => readTitleEvidence(request, thread.id, steeredTurns, context))
     let attempt
-    const title = await generateTitle(socketPath, thread, settings.selection,
-      updatedTitlePrompt(thread.name, evidence), signal, async () => {
+    const title = await inferTitle(thread, evidence, signal, async () => {
         // 先确保这次独立请求有可恢复的记录，展示偏好不影响这笔写入。
         attempt = await history.begin(thread.id, anchor)
       }).catch(() => undefined)
@@ -313,7 +338,7 @@ export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirecto
     if (!candidate || lifetime.aborted) return
     const { first } = candidate
     const signal = AbortSignal.any([lifetime, modelController.signal])
-    const title = await generateTitle(socketPath, candidate.thread, settings.selection, firstTitlePrompt(first.text), signal)
+    const title = await inferTitle(candidate.thread, { userMessages: [first.text] }, signal)
     if (!title || signal.aborted) return
     await submit(thread.id, () => withCodexReader(socketPath, signal, async request => {
       const saved = await readFirstTitleMessage(request, thread.id)
@@ -346,13 +371,21 @@ export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirecto
     return settings
   }, async (patch, signal) => {
     await ready
-    const { selection } = patch
+    const { selection, dshSelection } = patch
     const switches = Object.fromEntries(booleanSettings.filter(field => patch[field] !== undefined).map(field => [field, patch[field]]))
-    if ((selection === undefined && !Object.keys(switches).length)
+    if ((selection === undefined && dshSelection === undefined && !Object.keys(switches).length)
       || Object.values(switches).some(value => typeof value !== 'boolean')) {
       throw invalidCapabilityRequest('无效的拟标题设置。')
     }
-    let nextSelection = null
+    let nextSelection = null, nextDshSelection = null
+    if (dshSelection != null) {
+      const { provider, model, reasoningEffort } = dshSelection
+      if (reasoningEffort !== undefined || !requiredValue(provider) || !requiredValue(model)
+        || !await dshTitles?.hasModel(provider, model)) {
+        throw invalidCapabilityRequest('所选拟标题模型不在 DSH 目录中，或包含自定义思考强度。')
+      }
+      nextDshSelection = { provider, model }
+    }
     if (selection != null) {
       const { provider, model, reasoningEffort } = selection
       const selectedModel = provider === undefined && model === undefined ? null : { provider, model }
@@ -373,14 +406,20 @@ export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirecto
     }
     const saved = await preference.update(previous => {
       signal.throwIfAborted()
-      return { ...settings, ...previous, ...switches, ...(selection !== undefined && { selection: nextSelection }) }
+      return { ...settings, ...previous, ...switches, ...(selection !== undefined && { selection: nextSelection }),
+        ...(dshSelection !== undefined && { dshSelection: nextDshSelection }) }
     })
     applySettings(saved)
     return settings
   })
 
+  const modelsRoute = createCodexCapabilityRoute('title-models', lifetime, async () => ({
+    default: dshTitles?.defaultSelection() ?? null,
+    ...(dshTitles ? await dshTitles.catalog() : { groups: [], failures: [] }),
+  }))
+
   return {
-    route, schedule,
+    route, modelsRoute, schedule,
     watchHistory: history.watch,
     async readHistory(threadId) {
       await ready

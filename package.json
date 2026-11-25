@@ -51,6 +51,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
+    "@deepseek-ai/dsh-session-title-all-prompts-llm": "0.2.3-alpha.2",
     "@modelcontextprotocol/server": "2.2.0",
     "ws": "^8.18.3",
     "zod": "4.6.7"

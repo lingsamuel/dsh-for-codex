@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { createHistoryRoutes } from './history.mjs'
 import { readCodex } from './app-server.mjs'
+import { createDshTitleProvider } from './dsh-thread-title-provider.mjs'
 import { resolveWorktreeCwd } from './git-worktrees.mjs'
 import { createThreadSubmissionQueue } from './thread-runtime.mjs'
 import { createSidebarTerminalOwners, installCodexSidebarTerminals } from './sidebar-terminals.mjs'
@@ -48,7 +49,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),
   }))
   for (const route of createHistoryRoutes(undefined, signal, cacheDirectory, ctx.attachments, submit,
-    (draftId, threadId) => terminalOwners.associate(draftId, threadId))) {
+    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx))) {
     register(route)
   }
   const [{ formatCodexMarkdown }, { formatSessionMarkdown }, sessionMedia] = await Promise.all([
