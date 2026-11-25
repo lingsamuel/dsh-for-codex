@@ -10,10 +10,10 @@ function scriptValue(value) {
 }
 
 /** 在本页地址固定入口，装配对应的原生与 Codex 会话来源。 */
-export function installDualWebEntry(ctx, state) {
+export function installDualWebEntry(ctx, state, acpAgents = []) {
   ctx.inject(['webServer', 'clientModules'], scope => scope.on('webserver/index-inject', (table, peer) => {
     const codexBoot = scriptValue(selectCodexBoot(scope.clientModules.graphFor(peer.principal)))
-    const status = scriptValue(webModeStatus(state))
+    const status = scriptValue({ ...webModeStatus(state), ...(acpAgents.length && { acpAgents }) })
     // 交接画面要先于 DSH 的 head 同步启动脚本，避免脚本尚未到达时露出空白页。
     table.unshift({ kind: 'style', text: `
       ${modeHandoffStyles}

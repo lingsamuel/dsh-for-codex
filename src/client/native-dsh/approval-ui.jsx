@@ -112,7 +112,7 @@ function NativeApprovalDetail({ callId, useProjection, t }) {
   return request && <ApprovalRequestDetail request={request} t={t} />
 }
 
-function ApprovalFallback({ request, pending, t, children }) {
+export function ApprovalFallback({ request, pending, t, children }) {
   return <div data-codex-approval-fallback="" aria-busy={pending} style={{ ...cardWidth,
     overflow: 'hidden', border: '1px solid var(--dsw-alias-state-warn-secondary)', borderRadius: 'var(--dsw-radius-xl)',
     background: 'var(--dsw-specific-input-major)', boxShadow: 'var(--dsw-shadow-lv2)',

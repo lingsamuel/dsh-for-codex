@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { setTimeout as pause } from 'node:timers/promises'
+import { build } from 'esbuild'
+
+const cwd = '/fixture/acp'
+const rawId = 'same-native-id'
+const displayId = 'grok:' + rawId
+const workspace = { workspaceId: 'workspace', path: cwd, title: '工作区', sessionIds: [rawId] }
+const info = { sessionId: rawId, cwd, title: '原生 CLI 会话', updatedAt: '2026-11-25T00:00:00Z' }
+const capabilities = { loadSession: true, sessionCapabilities: { list: {} } }
+const update = (sessionUpdate, text, replay = false) => ({
+  kind: 'update', time: 1000, replay, update: { sessionUpdate, content: { type: 'text', text } },
+})
+const tool = (sessionUpdate, fields, replay = false) => ({
+  kind: 'update', time: 1000, replay, update: { sessionUpdate, toolCallId: 'tool', ...fields },
+})
+const done = stopReason => ({ kind: 'done', time: 1001, stopReason })
+
+// DSH Web 负责提供 store 模块，离线测试仅替换其快照订阅。
+const storeModule = 'data:text/javascript,' + encodeURIComponent(`
+  export function defineStore() { throw new Error('无 DOM 装配不需要界面存储') }
+  export function notifySubscribers(listeners) { for (const notify of [...listeners]) notify() }
+  export function createSnapshotStore(value) {
+    const listeners = new Set();
+    const set = next => { value = next; notifySubscribers(listeners) }
+    return { getSnapshot: () => value, subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+      set, update: edit => { const next = structuredClone(value); edit(next); set(next) } }
+  }
+`)
+
+async function sourceModule() {
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), contents: `
+      export { createAcpAdapter } from './src/client/native-acp/adapter.js'
+      export { createHarnessControllers } from './src/client/native-dsh/harness-controllers.js'
+      export { Context } from '@deepseek-ai/cordis'
+      export { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
+      export { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/src/client/service.ts'
+      export { ComposerBlockRegistry } from '@deepseek-ai/dsh-client-ui-conversation/src/client/input/blocks.ts'
+      export { registerMessageConversationNode } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/message.ts'
+      export { registerAssistantConversationNode } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/assistant.ts'
+      export { registerTurnTailConversationNode } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/turn-tail.ts'
+      export { registerChatConversationView } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/chat-snapshot-builder.ts'
+    ` },
+    bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent',
+    plugins: [{ name: 'dsh-snapshot-store', setup(builder) {
+      builder.onResolve({ filter: /^@deepseek-ai\/dsh-client-store$/ }, () => ({ path: storeModule, external: true }))
+    } }],
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text + '\n//# sourceURL=acp-assembly-test.mjs').toString('base64')}`)
+}
+
+async function fixture(t) {
+  const { createAcpAdapter, createHarnessControllers, Context, UiConversation, ConversationController, ComposerBlockRegistry,
+    registerMessageConversationNode, registerAssistantConversationNode, registerTurnTailConversationNode,
+    registerChatConversationView } = await sourceModule()
+  const { createSnapshotStore } = await import(storeModule)
+  const lifecycle = new AbortController()
+  const root = new Context()
+  t.after(async () => { lifecycle.abort(); await root.fiber.dispose() })
+  const previousDocument = globalThis.document
+  globalThis.document = { baseURI: 'http://localhost/web/' }
+  t.after(() => { globalThis.document = previousDocument })
+
+  let ready = Promise.withResolvers()
+  const calls = []
+  let rejectNextPrompt
+  t.mock.method(globalThis, 'fetch', async (input, options = {}) => {
+    const url = new URL(input)
+    const query = Object.fromEntries(url.searchParams)
+    const content = options.body === undefined ? undefined : JSON.parse(options.body)
+    calls.push([url.pathname, content ?? query])
+    if (url.pathname === '/web/api/acp/sessions') {
+      return Response.json({ sessions: [info], capabilities })
+    }
+    if (url.pathname === '/web/api/acp/watch') {
+      const body = new ReadableStream({ start: ready.resolve })
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+    }
+    if (url.pathname === '/web/api/acp/action') {
+      if (content.action === 'new') return Response.json({ session: { sessionId: 'new-raw', cwd } })
+      if (content.action === 'prompt' && rejectNextPrompt) {
+        rejectNextPrompt(content)
+        rejectNextPrompt = undefined
+        throw new TypeError('网络已断开')
+      }
+      return Response.json({ accepted: true })
+    }
+    throw new Error(`意外的请求 ${url.pathname}`)
+  })
+  const nativeWorkspaces = { list: createSnapshotStore({
+    phase: 'ready', state: 'idle', items: [workspace], archivedSessionIds: [], pinnedSessionIds: [],
+  }) }
+  const native = { id: 'dsh', workspaces: nativeWorkspaces, sessions: {
+    list: createSnapshotStore({ phase: 'ready', ids: [rawId], projectionsBySession: {}, byId: {
+      [rawId]: { id: rawId, cwd, displayTitle: 'DSH 会话', retainedBy: {} },
+    } }),
+    scopeOf() {}, searchResultLimit: 0,
+  } }
+  const agent = { id: 'grok', name: 'Grok' }
+  const source = createAcpAdapter(root, lifecycle.signal, agent, nativeWorkspaces)
+  const aggregate = createHarnessControllers([native, source])
+  root.provide('sessions', aggregate.sessions)
+  root.provide('workspaces', aggregate.workspaces)
+  const conversation = new UiConversation(root, aggregate.sessions)
+  registerMessageConversationNode(root)
+  registerAssistantConversationNode(root)
+  registerTurnTailConversationNode(root)
+  registerChatConversationView(root)
+  new ConversationController(root, { blocks: new ComposerBlockRegistry(), maxConcurrentFileUploads: createSnapshotStore(undefined) })
+  await source.start()
+  let revision = 0
+  async function emit(log, status, extra = {}) {
+    const stream = await ready.promise
+    const content = { info, status, revision: ++revision, log, permissions: [], configOptions: [], ...extra }
+    stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(content)}\n\n`))
+    for (let attempt = 0; attempt < 40 && source.sessions.binding(rawId)?.session.getSnapshot().openState === 'loading'; attempt++) {
+      await pause(1)
+    }
+    await pause(1)
+  }
+  async function closeWatch() {
+    const stream = await ready.promise
+    ready = Promise.withResolvers()
+    stream.close()
+  }
+  function failPrompt() {
+    const failed = Promise.withResolvers()
+    rejectNextPrompt = failed.resolve
+    return failed.promise
+  }
+  return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt }
+}
+
+test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用原生对话视图', async t => {
+  const { aggregate, conversation, calls, emit } = await fixture(t)
+  assert.deepEqual(aggregate.sessions.list.getSnapshot().ids, [rawId, displayId])
+  assert.equal(aggregate.sessions.list.getSnapshot().byId[displayId].displayTitle, info.title)
+  assert.deepEqual(aggregate.workspaces.list.getSnapshot().items[0].sessionIds, [rawId, displayId])
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView', facets: { conversation: true } })
+  t.after(() => reference.release())
+  const previous = [
+    update('user_message_chunk', 'CLI ', true), update('user_message_chunk', '问题', true),
+    update('agent_message_chunk', '旧回复', true),
+  ]
+  await emit(previous, 'idle')
+  const { ctx, session, eventSource } = await reference.ready
+  assert.equal(aggregate.sessions.scopeOf(ctx), displayId)
+  assert.equal(session.sessionId, displayId)
+  const chat = conversation.binding(displayId)
+  chat.activate('chat')
+  const text = () => {
+    const view = chat.target('chat').getSnapshot()
+    return view.order.flatMap(key => {
+      const { content, blocks } = view.nodes.get(key).data
+      return (content ?? blocks ?? []).map(block => block.text).filter(Boolean)
+    })
+  }
+  assert.deepEqual(text(), ['CLI 问题', '旧回复'])
+  assert.deepEqual(await ctx.conversation.sendSession(session, '网页续聊', [], 'queue'), { kind: 'success' })
+  const prompt = calls.find(([, body]) => body.action === 'prompt')[1]
+  assert.equal(prompt.sessionId, rawId)
+  assert.equal(prompt.cwd, cwd)
+  assert.deepEqual(prompt.content, [{ type: 'text', text: '网页续聊' }])
+  const submitted = { kind: 'prompt', time: 1002, requestId: prompt.requestId, content: prompt.content }
+  await emit([...previous, submitted, update('user_message_chunk', '网页续聊'), update('agent_message_chunk', '新'),
+    tool('tool_call', { title: '跑检查', status: 'in_progress', rawInput: { name: 'fixture' } })], 'running')
+  assert.ok(text().includes('新'))
+  assert.equal(text().filter(value => value === '网页续聊').length, 1)
+  assert.equal(session.getSnapshot().pendingSubmissions.length, 0)
+  assert.equal(session.getSnapshot().running, true)
+  assert.equal(eventSource.getSnapshot().entries.filter(({ event }) => event.type === 'tool/call').length, 1)
+  await emit([...previous, submitted, update('agent_message_chunk', '新'),
+    tool('tool_call', { title: '跑检查', status: 'in_progress' }),
+    tool('tool_call_update', { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '通过' } }] }),
+    update('agent_message_chunk', '结果'), done('end_turn')], 'idle')
+  assert.equal(eventSource.getSnapshot().entries
+    .find(({ event }) => event.type === 'tool/result').event.data.message.content[0].text, '通过')
+  assert.equal(session.getSnapshot().running, false)
+  assert.ok(text().includes('结果'))
+})
+
+test('ACP 来源转发权限、配置与取消，并允许同一原生会话继续', async t => {
+  const { aggregate, calls, emit } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { session } = await reference.ready
+  const options = [{ id: 'mode', type: 'select', currentValue: 'default' }]
+  const permissions = [{ requestId: 'ask', toolCall: { toolCallId: 'tool' }, options: [{ optionId: 'allow', kind: 'allow_once' }] }]
+  const prompt = { kind: 'prompt', time: 1000, requestId: 'existing', content: [{ type: 'text', text: '正在执行' }] }
+  await emit([prompt], 'running', { permissions, configOptions: options })
+  assert.deepEqual(session.acpPermissions.getSnapshot(), permissions)
+  assert.deepEqual(session.acpConfigOptions.getSnapshot(), options)
+  assert.equal((await session.replyPermission('ask', 'allow')).ok, true)
+  assert.equal((await session.setConfigOption('mode', 'plan')).ok, true)
+  assert.equal((await session.cancel()).ok, true)
+  assert.equal(session.getSnapshot().running, true)
+  await emit([prompt, done('cancelled')], 'idle')
+  assert.equal(session.getSnapshot().running, false)
+  assert.equal(session.acpPermissions.getSnapshot().length, 0)
+  const outcome = await session.prompt([{ type: 'text', text: '继续' }], 'queue')
+  assert.equal(outcome.ok, true)
+  const write = calls.filter(([path]) => path === '/web/api/acp/action').map(([, payload]) => payload)
+  assert.deepEqual(write.map(({ action, sessionId, cwd }) => [action, sessionId, cwd]),
+    ['permission', 'config', 'cancel', 'prompt'].map(action => [action, rawId, cwd]))
+  assert.deepEqual([write[0].requestId, write[0].optionId, write[1].configId, write[1].value], ['ask', 'allow', 'mode', 'plan'])
+  assert.equal(reference.binding.eventSource.getSnapshot().entries.at(-1).event.data.reason.kind, 'aborted')
+})
+
+test('ACP 新建保留原生会话身份，未知发送结果一次提交', async t => {
+  const { aggregate, calls, emit, failPrompt } = await fixture(t)
+  const created = await aggregate.sessions.create({ workspaceId: workspace.workspaceId, agentPreset: 'harness:grok' })
+  assert.equal(created, 'grok:new-raw')
+  assert.deepEqual(calls.find(([, body]) => body.action === 'new')[1], { agentId: 'grok', action: 'new', cwd })
+  assert.ok(aggregate.sessions.list.getSnapshot().byId[created].blank)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { session } = await reference.ready
+  failPrompt()
+  assert.equal((await session.prompt([{ type: 'text', text: '结果未知' }], 'queue')).ok, false)
+  assert.equal(calls.filter(([, body]) => body.action === 'prompt').length, 1)
+})
+
+test('ACP 提交回执丢失时接纳稍晚到达的 SSE，原生普通输入仍成功', async t => {
+  const { aggregate, calls, emit, failPrompt } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { ctx, session } = await reference.ready
+  const failed = failPrompt()
+  const result = ctx.conversation.sendSession(session, '等待回执', [], 'queue')
+  const prompt = await failed
+  await pause(0)
+  await emit([{ kind: 'prompt', time: 1000, requestId: prompt.requestId, content: prompt.content }, done('end_turn')], 'idle')
+  assert.deepEqual(await result, { kind: 'success' })
+  assert.equal(calls.filter(([, body]) => body.action === 'prompt').length, 1)
+  assert.equal(session.getSnapshot().running, false)
+  assert.equal(session.getSnapshot().promptError, null)
+})
+
+test('ACP 观察重连只发 GET，未知回执人工重试同正文沿用原提交 ID', async t => {
+  const { aggregate, calls, emit, closeWatch, failPrompt } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { ctx, session } = await reference.ready
+  const text = '手工核对后重试'
+  failPrompt()
+  assert.deepEqual(await ctx.conversation.sendSession(session, text, [], 'queue'), { kind: 'error' })
+  await closeWatch()
+  await emit([], 'idle')
+  const posts = () => calls.filter(([, body]) => body.action === 'prompt').map(([, body]) => body)
+  assert.equal(calls.filter(([path]) => path.endsWith('/watch')).length, 2)
+  assert.equal(posts().length, 1)
+  assert.deepEqual(await ctx.conversation.sendSession(session, text, [], 'queue'), { kind: 'success' })
+  assert.equal(posts().length, 2)
+  assert.equal(posts()[0].requestId, posts()[1].requestId)
+  assert.equal(session.getSnapshot().running, false)
+})
+
+test('ACP 原生重放后用权威回执核对结果，已接纳的人工重试不再提交', async t => {
+  const { aggregate, calls, emit, failPrompt } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { ctx, session } = await reference.ready
+  const text = '读取原生历史后确认'
+  failPrompt()
+  assert.deepEqual(await ctx.conversation.sendSession(session, text, [], 'queue'), { kind: 'error' })
+  const posts = () => calls.filter(([, body]) => body.action === 'prompt').map(([, body]) => body)
+  const [{ requestId }] = posts()
+  await emit([update('user_message_chunk', text, true), update('agent_message_chunk', '原生回复', true)],
+    'idle', { acceptedRequestIds: [requestId] })
+  assert.deepEqual(await ctx.conversation.sendSession(session, text, [], 'queue'), { kind: 'success' })
+  assert.equal(posts().length, 1)
+  assert.equal(session.getSnapshot().running, false)
+})
+
+test('ACP 已受理另一轮后，相同正文作为新消息发送', async t => {
+  const { aggregate, calls, emit, failPrompt } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { ctx, session } = await reference.ready
+  const send = text => ctx.conversation.sendSession(session, text, [], 'queue')
+  const posts = () => calls.filter(([, body]) => body.action === 'prompt').map(([, body]) => body)
+  failPrompt()
+  assert.deepEqual(await send('继续'), { kind: 'error' })
+  const [{ requestId: original }] = posts()
+  await emit([], 'idle', { acceptedRequestIds: [original] })
+  assert.deepEqual(await send('另一轮'), { kind: 'success' })
+  const other = posts().at(-1).requestId
+  await emit([], 'idle', { acceptedRequestIds: [original, other] })
+  assert.deepEqual(await send('继续'), { kind: 'success' })
+  assert.equal(posts().length, 3)
+  assert.notEqual(posts().at(-1).requestId, original)
+  assert.deepEqual(posts().at(-1).content, [{ type: 'text', text: '继续' }])
+})
+
+test('取消一个 ACP 历史等待者只释放自己的引用', async t => {
+  const { aggregate, calls, emit } = await fixture(t)
+  const waiter = new AbortController()
+  const pending = aggregate.sessions.retain(displayId, { source: 'recentViews', connection: true, signal: waiter.signal })
+  const current = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => current.release())
+  waiter.abort()
+  await assert.rejects(Promise.race([pending.ready, pause(100).then(() => { throw new Error('取消后仍在等待历史') })]), { name: 'AbortError' })
+  assert.deepEqual(aggregate.sessions.retainInfo(displayId).getSnapshot().retainedBy, { mainView: 1 })
+  await emit([update('user_message_chunk', '保留当前会话', true)], 'idle')
+  assert.equal((await current.ready).sessionId, displayId)
+  assert.equal(calls.filter(([path]) => path === '/web/api/acp/watch').length, 1)
+})

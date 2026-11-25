@@ -66,6 +66,25 @@
 
 启用共存后，可在插件的「Web 模式」设置中打开聚合页面，或访问 `?mode=aggregate`。原生 DSH 和 Codex 会话出现在同一个侧栏，使用来源标签区分。同一工作区内可直接切换已有会话。点击侧栏的「新建会话」后选择 DSH 或 Codex，随后使用原生编辑器发送消息。页面刷新会恢复选中的会话和相应草稿。
 
+#### 在聚合页接入 ACP Agent
+
+在当前共存 Profile 的 `cordis.patch.yml` 中，给已有的 `dsh-for-codex` 条目添加 `acpAgents`。下面以 Grok 为例。若 `grok` 不在 DSH Host 的 `PATH` 中，使用可执行文件的绝对路径。
+
+```yaml
+- id: dsh-for-codex
+  config:
+    sharedWeb: true
+    acpAgents:
+      - id: grok
+        name: Grok
+        command: grok
+        args: [--no-auto-update, agent, --no-leader, stdio]
+```
+
+`id` 用于区分会话来源，支持字母、数字、下划线和短横线，请为每个 Agent 使用不同的 ID。`name` 在侧栏和新建菜单中显示。可选的 `env` 为启动进程补充环境变量。命令、参数和环境由 Host 读取。
+
+先在 DSH Host 运行用户的环境中完成 Grok 登录，再重启 DSH 实例并打开聚合页。点击「新建会话」选择 Grok，或直接打开侧栏已有的 Grok 会话。ACP 网页编辑器支持文本输入。消息流、工具进度和审批使用会话自己的原生数据，模型或模式选项按 Agent 声明显示。已有会话的列出、历史重放和续聊能力取决于 Agent。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp) · [ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
+
 - 默认允许共存。侧栏「启用 Codex 模式」立即切换当前标签页，并更新随后打开且省略 `mode` 的页面默认值。其他标签页保留各自入口。
 - 关闭「允许标签页使用不同模式」后，当前实例按已保存的默认值统一进入一个模式，侧栏开关可切换整个实例。
 - 打开「Codex 独占」后，所有网页入口统一进入 Codex，侧栏开关隐藏，已有 DSH 标签页提示重新加载。后台 DSH 任务继续运行。退出独占时恢复之前的共存设置和默认值。

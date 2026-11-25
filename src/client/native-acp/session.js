@@ -1,0 +1,229 @@
+import { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/src/client/contract/events.ts'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { projectAcpEvents } from './events.js'
+import { acpRequest, watchAcpSession } from './transport.js'
+
+const accepted = { ok: true, value: { accepted: true } }
+const absentProjection = { getSnapshot: () => undefined, subscribe: () => () => {} }
+const observed = { reason: 'observed', attachments: [] }
+const failed = { reason: 'failed' }
+const receiptWaitMs = 1_000
+
+async function waitForReceipt(receipt, signal) {
+  if (receipt.observed || signal.aborted) return
+  let timeout
+  let onAbort
+  try {
+    const expired = new Promise(resolve => {
+      timeout = setTimeout(resolve, receiptWaitMs)
+      onAbort = resolve
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    await Promise.race([receipt.confirmation.promise, expired])
+  } finally {
+    clearTimeout(timeout)
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
+export function acpFailure(error, code = 'acp/unavailable') {
+  return { code: error?.code ?? code, message: error?.message ?? String(error) }
+}
+
+const unsupported = () => ({ ok: false, error: acpFailure('此 ACP Agent 未提供该会话操作。', 'acp/unsupported') })
+const ignore = async () => {}
+
+/** 将单个原生 ACP 会话暴露为 DSH 绑定。绑定释放仅关闭浏览器观察。 */
+export function createAcpSession(ctx, ownerSignal, agentId, info, publish) {
+  const { sessionId, cwd, blank } = info
+  const identity = { agentId, sessionId, cwd }
+  const eventSource = new MutableSessionEventSource()
+  const acpPermissions = createSnapshotStore([])
+  const acpConfigOptions = createSnapshotStore([])
+  const state = createSnapshotStore({
+    sessionId, blank, running: false, subagent: null, removed: false, pendingSubmissions: [],
+    openState: 'loading', openError: null, hasMore: false, historyWasPartial: false, loadingOlder: false,
+    historyLoadStatus: 'idle', promptError: null, lastAgentError: null, promptAttempted: false, awaitingFirstTurn: false,
+  })
+  const ready = Promise.withResolvers()
+  const submissions = new Map()
+  const receipts = new Map()
+  let watch
+  let sending
+  let hostRunning = false
+  function publishInput(edit) {
+    state.update(next => {
+      edit?.(next)
+      next.running = hostRunning || sending !== undefined
+      next.pendingSubmissions = [...submissions.values()].filter(item => item.accepted).map(item => item.echo)
+    })
+  }
+
+  function acknowledge(submission) {
+    if (!submission || submission.accepted) return
+    submission.accepted = true
+    submission.onAccept?.()
+  }
+
+  function retire(requestId, outcome) {
+    const submission = submissions.get(requestId)
+    if (!submission) return
+    submissions.delete(requestId)
+    submission.onRetire?.(outcome)
+  }
+
+  function observeSubmission(requestId) {
+    acknowledge(submissions.get(requestId))
+    retire(requestId, observed)
+  }
+
+  function receive(snapshot) {
+    const { status, log, permissions, configOptions, error, acceptedRequestIds } = snapshot
+    if (snapshot.info?.sessionId !== sessionId || !Array.isArray(log)) return
+    hostRunning = status === 'running'
+    const received = new Set(acceptedRequestIds)
+    for (const entry of log) {
+      if (entry.kind === 'prompt') received.add(entry.requestId)
+    }
+    for (const receipt of receipts.values()) {
+      if (!received.has(receipt.requestId)) continue
+      receipt.observed = true
+      receipt.confirmation.resolve()
+      if (sending === receipt) sending = undefined
+    }
+    for (const requestId of received) observeSubmission(requestId)
+    if (status === 'unavailable') {
+      sending = undefined
+      for (const [id, item] of submissions) { if (item.accepted) retire(id, failed) }
+    }
+    eventSource.replace(projectAcpEvents(log, status, agentId), false)
+    acpPermissions.set(permissions ?? [])
+    acpConfigOptions.set(configOptions ?? [])
+    publishInput(next => {
+      next.blank &&= !log.length
+      next.openState = status === 'opening' ? 'loading'
+        : status === 'unavailable' && !log.length ? 'error' : 'open'
+      next.openError = next.openState === 'error' ? acpFailure(error ?? 'ACP 会话不可用。') : null
+      next.lastAgentError = error ? acpFailure(error).message : null
+    })
+    const snapshotState = state.getSnapshot()
+    publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank })
+    if (status !== 'opening') ready.resolve(binding)
+  }
+
+  function disconnected(error) {
+    acpPermissions.set([])
+    if (state.getSnapshot().openState === 'loading') {
+      publishInput(next => { next.openState = 'error'; next.openError = acpFailure(error) })
+      ready.resolve(binding)
+    }
+  }
+
+  function connect() {
+    if (watch || ownerSignal.aborted) return
+    watch = new AbortController()
+    watchAcpSession(identity, AbortSignal.any([watch.signal, ownerSignal]), receive, disconnected)
+  }
+
+  function disconnect() {
+    watch?.abort()
+    watch = undefined
+  }
+
+  const action = (name, fields, signal) => acpRequest('action', {}, signal ? AbortSignal.any([signal, ownerSignal]) : ownerSignal,
+    { ...identity, action: name, ...fields })
+
+  async function control(name, fields) {
+    try {
+      await action(name, fields)
+      return accepted
+    } catch (error) {
+      const failure = acpFailure(error)
+      if (name === 'cancel') publishInput(next => { next.promptError = { op: 'stop', error: failure } })
+      return { ok: false, error: failure }
+    }
+  }
+
+  function completePrompt(key, receipt, retry) {
+    if (receipts.get(key) === receipt) {
+      // 已受理的轮次结束之前的草稿重试资格。保留仍在对账的后续提交。
+      for (const [pendingKey, pending] of receipts) {
+        receipts.delete(pendingKey)
+        if (pending === receipt) break
+      }
+    }
+    if (sending === receipt) {
+      sending = undefined
+      // 重试的 HTTP 受理也可能只是 Host 核对到旧回执。运行状态继续由观察流确认。
+      if (!retry) hostRunning = true
+    }
+    if (receipt.observed) observeSubmission(receipt.requestId)
+    else acknowledge(submissions.get(receipt.requestId))
+    publishInput(next => { next.blank = false; next.promptError = null })
+    publish(undefined, { running: state.getSnapshot().running, blank: false })
+    return accepted
+  }
+
+  const session = {
+    sessionId, getSnapshot: state.getSnapshot, subscribe: state.subscribe,
+    projections: { faceOf: () => absentProjection },
+    acpPermissions,
+    acpConfigOptions,
+    replyPermission: (requestId, optionId) => control('permission', { requestId, optionId }),
+    setConfigOption: (configId, value) => control('config', { configId, value }),
+    cancel: () => control('cancel'),
+    beginSubmission({ mode, text, attachments, onAccept, onRetire }) {
+      const key = JSON.stringify(text === '' ? [] : [{ type: 'text', text }])
+      const retry = attachments.length === 0 && receipts.get(key)
+      const requestId = retry && retry !== sending ? retry.requestId : randomUUID()
+      submissions.set(requestId, { echo: { requestId, time: Date.now(), text, attachments,
+        placement: mode === 'steer' ? 'steering' : 'transcript' }, onAccept, onRetire })
+      return { requestId, abandon: () => retire(requestId, failed) }
+    },
+    async prompt(content, mode, signal, requestId = randomUUID()) {
+      const key = JSON.stringify(content)
+      const retry = receipts.get(key)
+      const receipt = retry ?? { requestId, confirmation: Promise.withResolvers(), observed: false }
+      let attempted = false
+      try {
+        if (!content.every(part => part.type === 'text')) throw new Error('此 ACP 会话目前只接受文本。')
+        signal?.throwIfAborted()
+        ownerSignal.throwIfAborted()
+        if (mode !== 'steer' && receipt.observed) return completePrompt(key, receipt, retry)
+        if (hostRunning || sending !== undefined || mode === 'steer') throw new Error('请等待当前 ACP 轮次结束。')
+        receipts.set(key, receipt)
+        sending = receipt
+        publishInput(next => { next.promptError = null; next.promptAttempted = true })
+        attempted = true
+        const submitting = action('prompt', { content, requestId: receipt.requestId }, signal)
+        const result = await Promise.race([submitting, receipt.confirmation.promise])
+        if (!receipt.observed && result?.accepted !== true) throw new TypeError('Agent 暂未确认接收消息。')
+        return completePrompt(key, receipt, retry)
+      } catch (reason) {
+        if (receipt.observed && attempted) return completePrompt(key, receipt, retry)
+        const uncertain = attempted && (reason instanceof TypeError || signal?.aborted)
+        if (uncertain) {
+          // 等不到回执时只释放编辑器，保留原请求身份供迟到的 SSE 和同正文人工重试对账。
+          if (!signal?.aborted) await waitForReceipt(receipt, ownerSignal)
+          if (receipt.observed) return completePrompt(key, receipt, retry)
+        } else if (attempted && !retry && receipts.get(key) === receipt) receipts.delete(key)
+        if (sending === receipt && attempted) sending = undefined
+        retire(requestId, failed)
+        const error = uncertain
+          ? acpFailure('无法确认 ACP 消息是否送达，请核对会话后再发送。', 'acp/result-unknown') : acpFailure(reason)
+        publishInput(next => { next.promptError = { op: 'send', error } })
+        return { ok: false, error }
+      }
+    },
+    rename: async () => unsupported(),
+    readAttachment: async () => unsupported(),
+    updateQueue: async () => unsupported(),
+    command: async () => ({ ok: true, value: { matched: false } }),
+    loadOlder: ignore,
+    loadThrough: ignore,
+    consumeOlder: () => false,
+  }
+  const binding = { sessionId, ctx, session, eventSource }
+  return { binding, ready: ready.promise, connect, disconnect }
+}
