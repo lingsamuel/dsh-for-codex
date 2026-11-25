@@ -149,6 +149,19 @@
 - 用源码 `npm start` 启动极简实例，用普通包启动独立共存实例。两种页面均从设置添加标准 ACP SDK 夹具，通过新建菜单发送并读回原生会话回复。普通版验证自动保存改名、保留来源 ID，并确认移除后的新建菜单。极简版确认原有 Codex 历史可从默认聚合页和显式 Codex 入口读回。
 - 在极简实例停用有待定审批的 Agent。刷新后该来源已从新建菜单消失，原会话仍能完成同一条审批。Host 重启后读回停用状态，设置接口始终遮蔽已保存的环境变量值。
 
+### 内置 ACP 启动预设
+
+在极简版和共存版的「设置 → ACP Agents → 添加 Agent」提供「Grok」「Claude Code」「自定义」。选中任一项都打开现有添加表单。预设填入名称、命令和参数，字段仍可编辑，自定义打开空表单。选择预设只填写浏览器草稿，用户点击「添加 Agent」后沿用现有的设置保存与刷新流程。安装和登录由用户在 DSH Host 环境中完成，命令可改为可执行文件的绝对路径。
+
+| 预设 | 启动命令 | 启动参数 | 使用条件 |
+| --- | --- | --- | --- |
+| Grok | `grok` | `["--no-auto-update","agent","--no-leader","stdio"]` | Host 上安装并登录 Grok Build，启动参数沿用阶段二验收值。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp) |
+| Claude Code | `claude-agent-acp` | `[]` | Host 上安装 Claude Agent ACP 适配器并按其说明配置认证。 [Claude Agent ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables) |
+
+预设数据只用于初始化添加表单，保存时沿用现有 Agent 字段和稳定 ID。重新进入设置时按已保存的配置显示。用隔离 Profile 验证选择预设后字段预填、取消后列表无变化、编辑后按实际填写值新增，以及自定义入口仍能添加。同步更新用户指南。Claude Code 的真实会话交互和原生历史兼容性依照阶段三验收。
+
+验收使用源码极简实例和安装普通包的共存实例，两边均验证预填、取消、编辑后保存、自定义和刷新恢复。保存的测试条目保持停用，验收范围为设置流程。仓库测试通过 473 项。
+
 ## 阶段三：只改配置接入 Claude Code
 
 1. 在阶段二的同一个项目构建上添加 Claude Code 的 ACP 启动配置，使用现成的 Claude Agent SDK 适配器。复用通用连接、审批、事件转换和会话控制。 [Claude Agent ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp)

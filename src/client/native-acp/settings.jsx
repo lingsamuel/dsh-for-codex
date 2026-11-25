@@ -1,5 +1,5 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { Button, IconApiOutlineMedium, IconPlusOutlineRegular, Input, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconApiOutlineMedium, IconPlusOutlineRegular, Input, Menu, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from '@deepseek-ai/dsh-client-ui-settings-models/src/client/ModelsSection.module.css'
 import { useEffect, useId, useState, useSyncExternalStore } from 'react'
 import { leaveBlock } from '../web-mode.jsx'
@@ -9,10 +9,12 @@ const locale = 'acp.settings'
 const labels = {
   zh: {
     title: 'ACP Agents', loading: '正在读取 ACP Agent 设置…', empty: '尚未配置 ACP Agent。', retry: '重试',
-    add: '添加 Agent', adding: '正在添加…', edit: '编辑', done: '完成', cancel: '取消', remove: '移除 Agent',
+    add: '添加 Agent', adding: '正在添加…', custom: '自定义', edit: '编辑', done: '完成', cancel: '取消', remove: '移除 Agent',
     removeTitle: '移除 {name}？', removeHelp: '此操作会从当前实例移除该来源。会话仍保存在 Agent 中。',
     enabled: '启用', enableAgent: '启用 {name}', name: '显示名称', command: '启动命令', arguments: '启动参数',
     commandHelp: '输入可执行程序名称或路径。', argsHelp: '使用 JSON 字符串数组，例如 ["--acp"]。',
+    grokHelp: '在 DSH Host 上安装并登录 Grok Build。命令可填写绝对路径。',
+    claudeHelp: '在 DSH Host 上安装 Claude Agent ACP 适配器并配置认证。命令可填写绝对路径。',
     invalidArguments: '请输入 JSON 字符串数组。', required: '此项不能为空。',
     environment: '环境变量', envKey: '变量名', envValue: '变量值', addEnv: '添加变量', removeEnv: '移除变量',
     removeEnvKey: '移除变量 {key}', replaceEnv: '输入新值以替换，留空保留原值。', duplicateEnv: '变量名必须唯一。',
@@ -21,10 +23,12 @@ const labels = {
   },
   en: {
     title: 'ACP Agents', loading: 'Reading ACP Agent settings…', empty: 'No ACP Agents are configured.', retry: 'Retry',
-    add: 'Add Agent', adding: 'Adding…', edit: 'Edit', done: 'Done', cancel: 'Cancel', remove: 'Remove Agent',
+    add: 'Add Agent', adding: 'Adding…', custom: 'Custom', edit: 'Edit', done: 'Done', cancel: 'Cancel', remove: 'Remove Agent',
     removeTitle: 'Remove {name}?', removeHelp: 'This removes the source from this instance. Sessions remain with the Agent.',
     enabled: 'Enabled', enableAgent: 'Enable {name}', name: 'Display name', command: 'Launch command', arguments: 'Launch arguments',
     commandHelp: 'Enter an executable name or path.', argsHelp: 'Use a JSON array of strings, for example ["--acp"].',
+    grokHelp: 'Install and sign in to Grok Build on the DSH host. You can enter an absolute path.',
+    claudeHelp: 'Install and configure authentication for Claude Agent ACP on the DSH host. You can enter an absolute path.',
     invalidArguments: 'Enter a JSON array of strings.', required: 'This field is required.',
     environment: 'Environment variables', envKey: 'Variable name', envValue: 'Variable value', addEnv: 'Add variable', removeEnv: 'Remove variable',
     removeEnvKey: 'Remove variable {key}', replaceEnv: 'Enter a replacement or leave the field blank to keep the current value.', duplicateEnv: 'Each variable name must be unique.',
@@ -32,6 +36,10 @@ const labels = {
     submission: 'Wait for the current submission to finish.', draft: 'Reloading will discard edits, model choices, or attachments kept only in this page. Continue?',
   },
 }
+const agentPresets = [
+  { id: 'grok', name: 'Grok', command: 'grok', args: ['--no-auto-update', 'agent', '--no-leader', 'stdio'], help: 'grokHelp' },
+  { id: 'claude', name: 'Claude Code', command: 'claude-agent-acp', args: [], help: 'claudeHelp' },
+]
 const requiredText = value => value.trim() || undefined
 const secretInput = { type: 'password', autoComplete: 'new-password' }
 
@@ -168,10 +176,22 @@ function AgentRow({ agent, mutate, disabled, t }) {
   </li>
 }
 
-function AddAgent({ mutate, close, disabled, t }) {
-  const [name, setName] = useState('')
-  const [command, setCommand] = useState('')
-  const [argsText, setArgsText] = useState('')
+function AddAgentMenu({ choose, disabled, t }) {
+  const [open, setOpen] = useState(false)
+  const items = [...agentPresets.map(({ id, name }) => ({ id, label: name })), { id: 'custom', label: t('custom') }]
+  return <div><Menu open={open} onClose={() => setOpen(false)} portal autoFocus items={items}
+    onSelect={id => {
+      setOpen(false)
+      choose(id)
+    }}
+    anchor={<Button size="sm" variant="outline" icon={<IconPlusOutlineRegular size={14} />} disabled={disabled}
+      aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{t('add')}</Button>} /></div>
+}
+
+function AddAgent({ preset, mutate, close, disabled, t }) {
+  const [name, setName] = useState(preset?.name ?? '')
+  const [command, setCommand] = useState(preset?.command ?? '')
+  const [argsText, setArgsText] = useState(preset ? JSON.stringify(preset.args) : '')
   const [enabled, setEnabled] = useState(true)
   const [env, setEnv] = useState([])
   const [nextEnvId, setNextEnvId] = useState(0)
@@ -195,7 +215,7 @@ function AddAgent({ mutate, close, disabled, t }) {
   return <form className={css.editor} data-codex-unsaved-edit={dirty ? '' : undefined} onSubmit={add}>
     <div className={css.editorTitle}>{t('add')}</div>
     <TextField label={t('name')} value={name} disabled={unavailable} required onChange={event => setName(event.target.value)} />
-    <TextField label={t('command')} value={command} hint={t('commandHelp')} disabled={unavailable} required
+    <TextField label={t('command')} value={command} hint={t(preset?.help ?? 'commandHelp')} disabled={unavailable} required
       onChange={event => setCommand(event.target.value)} />
     <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
       disabled={unavailable} onChange={event => setArgsText(event.target.value)} />
@@ -224,7 +244,7 @@ function AddAgent({ mutate, close, disabled, t }) {
 
 function AcpSettings({ store, requests, activeSources, checkLeave, t }) {
   const { view, loading, pending, error } = useSyncExternalStore(store.subscribe, store.getSnapshot)
-  const [adding, setAdding] = useState(false)
+  const [adding, setAdding] = useState(null)
   const [blocked, setBlocked] = useState(false)
   useEffect(() => { void requests.load() }, [requests])
   const reloadNeeded = view && acpSourcesChanged(activeSources, view.agents)
@@ -251,9 +271,9 @@ function AcpSettings({ store, requests, activeSources, checkLeave, t }) {
       <ul className={css.rows}>
         {view.agents.map(agent => <AgentRow key={agent.id} {...{ agent, t }} mutate={requests.mutate} disabled={loading} />)}
       </ul>
-      {adding ? <AddAgent t={t} mutate={requests.mutate} disabled={loading} close={() => setAdding(false)} />
-        : <div><Button size="sm" variant="outline" icon={<IconPlusOutlineRegular size={14} />} disabled={loading}
-          onClick={() => setAdding(true)}>{t('add')}</Button></div>}
+      {adding ? <AddAgent preset={agentPresets.find(({ id }) => id === adding)} t={t} mutate={requests.mutate}
+        disabled={loading} close={() => setAdding(null)} />
+        : <AddAgentMenu choose={setAdding} disabled={loading} t={t} />}
     </>}
   </div>
 }

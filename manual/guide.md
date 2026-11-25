@@ -78,17 +78,14 @@
 
 ### 在设置中接入 ACP Agent
 
-在普通版或极简版的「设置 → ACP Agents」选择「Add Agent」。以 Grok 为例，在 DSH Host 运行用户的环境中完成 Grok 登录，然后填写以下字段。
+在普通版或极简版的「设置 → ACP Agents → 添加 Agent」选择 Grok、Claude Code 或自定义。预设会填好名称、启动命令和参数，可以编辑后再添加。选择自定义会打开空表单。
 
-| 字段 | 示例 |
-| --- | --- |
-| Display name | `Grok` |
-| Launch command | `grok` |
-| Launch arguments | `["--no-auto-update","agent","--no-leader","stdio"]` |
+- **Grok** 使用 `grok`，在 DSH Host 运行用户的环境中安装并登录 Grok Build。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp)
+- **Claude Code** 使用 `claude-agent-acp`，在 Host 上安装适配器并按其说明配置认证。 [Claude Agent ACP 安装说明](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables)
 
 启动参数使用 JSON 字符串数组。若命令不在 Host 的 `PATH` 中，请填写绝对路径。可选的环境变量由 Host 在启动 Agent 时传入。已保存的值在网页中遮蔽。
 
-添加后按网页提示刷新。共存实例打开聚合页，极简实例打开默认页面，再从「新建会话」选择 Agent，或在侧栏打开已有会话。发送文本、查看工具进度、回应审批和取消均在会话内完成。已有会话的列出、历史重放、续聊和会话选项取决于 Agent 支持的 ACP 能力。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp) · [ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
+添加后按网页提示刷新。共存实例打开聚合页，极简实例打开默认页面，再从「新建会话」选择 Agent，或在侧栏打开已有会话。发送文本、查看工具进度、回应审批和取消均在会话内完成。已有会话的列出、历史重放、续聊和会话选项取决于 Agent 支持的 ACP 能力。 [ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
 
 修改、启用和停用在设置页自动应用。停用或移除会从新建菜单移除该来源，正在运行的会话仍可完成当前轮次。已有的 `acpAgents` 启动配置会作为初始值。首次通过设置页修改后，以该 Profile 保存的列表为准。
 
