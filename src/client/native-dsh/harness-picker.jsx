@@ -1,5 +1,5 @@
 import { cloneElement, useCallback, useRef, useState, useSyncExternalStore } from 'react'
-import { FishLogo, IconAgentPresetOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { FISH_LOGO_PATH, FISH_LOGO_VIEWBOX, IconAgentPresetOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import claudeIcon from '../../../assets/claude-icon.svg'
 import grokIcon from '../../../assets/grok-icon.svg'
 import { selectSessionScheduleFacts } from '../../../forks/dsh-schedule-for-codex/client/session-schedule-state.ts'
@@ -52,8 +52,14 @@ function HarnessSourceIcon({ source, sessionId, useClockCatalog }) {
   const size = 16
   const icon = brandIcons.get(brand)
   if (icon) return <img src={icon} width={size} height={size} alt={name} title={name} draggable={false} />
-  const Mark = id === 'codex' ? CodexBrandMark : id === 'dsh' ? FishLogo : IconAgentPresetOutlineRegular
-  return <span role="img" aria-label={name} title={name}><Mark size={size} /></span>
+  // 让原生图标槽直接居中 SVG，避免文字容器的行高和基线抬高图标。
+  if (id === 'codex') return <CodexBrandMark size={size} title={name} />
+  const fish = id === 'dsh'
+  const { width, height } = fish ? FISH_LOGO_VIEWBOX : { width: size, height: size }
+  return <svg width={size} height={size} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={name}>
+    <title>{name}</title>
+    {fish ? <path d={FISH_LOGO_PATH} fill="currentColor" /> : <IconAgentPresetOutlineRegular size={size} />}
+  </svg>
 }
 
 /** 沿用 DSH 的新建按钮、原生菜单和工作区导航，将来源作为创建请求的一部分。 */
