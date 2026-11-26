@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createHarnessControllers, harnessPresetId, harnessSessionId } from '../src/client/native-dsh/harness-controllers.js'
+import { createHarnessControllers as assembleHarnessControllers, harnessPresetId, harnessSessionId } from '../src/client/native-dsh/harness-controllers.js'
+import { aggregateDirectoryWorkspaceId } from '../src/client/native-dsh/aggregate-workspace-groups.js'
 
 function observable(initial) {
   let value = initial
@@ -16,6 +17,10 @@ function observable(initial) {
       for (const listener of listeners) listener()
     },
   }
+}
+
+function createHarnessControllers(sources, restore, baseId, options) {
+  return assembleHarnessControllers(sources, restore, baseId, { workspaceOrder: observable([]), ...options })
 }
 
 function source(id, phase = 'ready') {
@@ -159,6 +164,64 @@ test('Codex 目录离线时极简聚合仍就绪到 ACP 来源', () => {
   ref.release()
 })
 
+test('聚合工作区拖动同时处理不同来源并保留暂时不在目录里的位置', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex')
+  const grok = source('grok')
+  const codexView = codex.workspaces.list.getSnapshot()
+  const grokView = grok.workspaces.list.getSnapshot()
+  codex.workspaces.list.set({ ...codexView, items: [{ ...codex.workspace, path: '/codex' }] })
+  grok.workspaces.list.set({ ...grokView, items: [{ ...grok.workspace, path: '/grok' }] })
+  const workspaceOrder = observable([])
+  const { workspaces } = createHarnessControllers([dsh, codex, grok], undefined, 'dsh', { workspaceOrder })
+  const ids = () => workspaces.list.getSnapshot().items.map(row => row.workspaceId)
+  const paths = () => workspaces.list.getSnapshot().items.map(row => row.path)
+  const [dshId, codexId, grokId] = ids()
+  await workspaces.insertBefore(grokId, dshId)
+  assert.deepEqual(paths(), ['/grok', '/project', '/codex'])
+  assert.deepEqual(workspaceOrder.getSnapshot(), [grokId, dshId, codexId])
+  assert.deepEqual([...dsh.calls, ...grok.calls, ...codex.calls], [])
+  grok.workspaces.list.set({ ...grokView, phase: 'pending', items: [] })
+  await workspaces.insertBefore(codexId, dshId)
+  assert.deepEqual(paths(), ['/codex', '/project'])
+  grok.workspaces.list.set({ ...grokView, items: [{ ...grok.workspace, path: '/grok' }] })
+  assert.deepEqual(paths(), ['/grok', '/codex', '/project'])
+})
+
+test('已核对的目录别名共享工作区显示身份，创建沿用目标来源的原始工作区', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex')
+  const paths = observable({ '/alias': '/project' })
+  const codexView = codex.workspaces.list.getSnapshot()
+  codex.workspaces.list.set({ ...codexView, items: [{ ...codex.workspace,
+    workspaceId: 'project:codex', path: '/alias' }] })
+  const raw = codex.sessions.list.getSnapshot()
+  codex.sessions.list.set({ ...raw, byId: { ...raw.byId, blank: { ...raw.byId.blank, cwd: '/alias' } } })
+  const combined = createHarnessControllers([dsh, codex], undefined, 'dsh', { paths })
+  const [workspace] = combined.workspaces.list.getSnapshot().items
+  assert.equal(combined.workspaces.list.getSnapshot().items.length, 1)
+  assert.equal(workspace.path, '/project')
+  assert.deepEqual(workspace.sessionIds, ['same', 'blank', 'codex:same', 'codex:blank'])
+  const request = { workspaceId: workspace.workspaceId, agentPreset: harnessPresetId('codex') }
+  await combined.sessions.create(request)
+  assert.equal(codex.calls[0][1].workspaceId, 'project:codex')
+  const blank = combined.sessions.list.getSnapshot().byId['codex:blank']
+  assert.equal(blank.cwd, workspace.path)
+  assert.equal(blank.nativeCwd, '/alias')
+  assert.equal(await combined.sessions.create({ workspaceId: workspace.workspaceId, sessionId: blank.id }), 'codex:blank')
+  assert.deepEqual(codex.calls.at(-1), ['create', { workspaceId: 'project:codex', sessionId: 'blank' }])
+  await assert.rejects(combined.workspaces.rename(workspace.workspaceId, 'ambiguous'), /来源/)
+  await combined.workspaces.rename('dsh-project', 'explicit DSH')
+  assert.deepEqual(dsh.calls.at(-1), ['rename', 'dsh-project', 'explicit DSH'])
+
+  // Codex 启动清单已核对的路径在聚合新的路径请求返回前也可恢复草稿。
+  codex.sessions.list.set({ ...raw, byId: { ...raw.byId,
+    blank: { ...raw.byId.blank, cwd: '/alias', workspacePath: '/project' } } })
+  const opening = createHarnessControllers([dsh, codex], undefined, 'dsh')
+  assert.equal(opening.sessions.list.getSnapshot().byId['codex:blank'].cwd, '/project')
+  assert.equal(opening.sessions.list.getSnapshot().byId['codex:blank'].nativeCwd, '/alias')
+})
+
 test('极简聚合的 ACP 名称可与 Codex 原生工作区前缀相同', async () => {
   const codex = source('codex')
   const agent = source('project')
@@ -168,7 +231,7 @@ test('极简聚合的 ACP 名称可与 Codex 原生工作区前缀相同', async
     items: [{ ...agent.workspace, workspaceId: '/other', path: '/other' }] })
   const { workspaces, workspaceIdentity } = createHarnessControllers([codex, agent], undefined, 'codex')
   const [original, external] = workspaces.list.getSnapshot().items
-  assert.equal(original.workspaceId, 'project:fixture')
+  assert.equal(original.workspaceId, aggregateDirectoryWorkspaceId('/project'))
   assert.deepEqual(workspaceIdentity(original.workspaceId), { sourceId: 'codex', nativeId: 'project:fixture' })
   assert.deepEqual(workspaceIdentity(external.workspaceId), { sourceId: 'project', nativeId: '/other' })
   await workspaces.rename(original.workspaceId, 'Codex 原生项目')
@@ -217,7 +280,7 @@ test('原始 ID 相同的会话独立列出、绑定、提交和归档', async (
   assert.deepEqual(aggregate.sessionIdentity(external), { sourceId: 'codex', nativeId: 'same' })
   assert.deepEqual(sessions.list.getSnapshot().ids, ['same', 'blank', 'codex:same', 'codex:blank'])
   assert.deepEqual(workspaces.list.getSnapshot().items.map(({ workspaceId, sessionIds }) => ({ workspaceId, sessionIds })),
-    [{ workspaceId: 'dsh-project', sessionIds: ['same', 'blank', 'codex:same', 'codex:blank'] }])
+    [{ workspaceId: aggregateDirectoryWorkspaceId('/project'), sessionIds: ['same', 'blank', 'codex:same', 'codex:blank'] }])
 
   const controller = new AbortController()
   const options = { source: 'mainView', facets: { conversation: true }, signal: controller.signal }
@@ -311,7 +374,8 @@ test('显式来源只能复用自己的草稿，项目路由保留原生工作�
   const { sessions, workspaces, workspaceIdentity } = createHarnessControllers([dsh, codex, grok])
   assert.equal(harnessPresetId('codex'), 'harness:codex')
   assert.equal(sessions.list.getSnapshot().byId['codex:blank'].projectionValues.agentPreset, 'harness:codex')
-  assert.deepEqual(workspaces.list.getSnapshot().items.map(item => item.workspaceId), ['dsh-project', 'grok:grok-project'])
+  assert.deepEqual(workspaces.list.getSnapshot().items.map(item => item.workspaceId),
+    ['/project', '/Project'].map(aggregateDirectoryWorkspaceId))
   assert.deepEqual(workspaceIdentity('dsh-project'), { sourceId: 'dsh', nativeId: 'dsh-project' })
   assert.equal(await sessions.create({ workspaceId: 'dsh-project', sessionId: 'blank', agentPreset: harnessPresetId('codex') }), 'codex:blank')
   assert.deepEqual(codex.calls, [['create', { workspaceId: 'codex-project', sessionId: 'blank' }]])
@@ -323,7 +387,7 @@ test('显式来源只能复用自己的草稿，项目路由保留原生工作�
   assert.deepEqual(codex.calls.at(-1), ['insertSessionBefore', 'codex-project', 'same', undefined])
   const renamed = await workspaces.rename('grok:grok-project', 'Grok 项目')
   assert.deepEqual(grok.calls, [['rename', 'grok-project', 'Grok 项目']])
-  assert.equal(renamed.workspaceId, 'grok:grok-project')
+  assert.equal(renamed.workspaceId, aggregateDirectoryWorkspaceId('/Project'))
   assert.equal(await sessions.create({ workspaceId: 'grok:grok-project' }), 'grok:blank')
   assert.deepEqual(grok.calls.at(-1), ['create', { workspaceId: 'grok-project', sessionId: 'blank' }])
   assert.equal(await sessions.create({ workspaceId: 'dsh-project', agentPreset: harnessPresetId('grok') }), 'grok:new')

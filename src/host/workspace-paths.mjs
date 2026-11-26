@@ -16,8 +16,7 @@ export async function resolveWorkspaceFileScope(id, readWorkspace) {
   if (await isWorkspaceDirectory(cwd)) return { sessionId, workspaceRoot: cwd }
 }
 
-/** 只有文件系统能证明是同一目录时，才折叠大小写不同的原生工作目录。 */
-export async function resolveWorkspacePaths(paths) {
+async function inspectWorkspacePaths(paths, preserveLinkPath) {
   const children = new Map()
   const spellings = new Map()
   function directoryNames(path) {
@@ -40,20 +39,24 @@ export async function resolveWorkspacePaths(paths) {
     return spellings.get(path)
   }
 
-  const resolved = await Promise.all([...new Set(paths)].map(async cwd => {
-    if (!cwd || !isAbsolute(cwd)) return null
+  return Promise.all([...new Set(paths)].map(async cwd => {
+    if (typeof cwd !== 'string' || !isAbsolute(cwd)) return null
     try {
       const [resolvedPath, identity] = await Promise.all([realpath(cwd), stat(cwd, { bigint: true })])
       if (!identity.isDirectory()) return null
-      const path = normalize(resolvedPath).toLowerCase() === normalize(cwd).toLowerCase() ? resolvedPath : cwd
+      const keepLink = preserveLinkPath && normalize(resolvedPath).toLowerCase() !== normalize(cwd).toLowerCase()
       // WSL 对 Windows 挂载目录的 realpath 可能沿用查询的大小写，从实际目录项读回名称。
-      const display = await actualSpelling(path)
-      return { cwd, display, identity }
+      const display = await actualSpelling(keepLink ? cwd : resolvedPath)
+      return { cwd, display, identity, resolvedPath }
     } catch {
       return null
     }
   }))
+}
 
+/** 只有文件系统能证明是同一目录时，才折叠大小写不同的原生工作目录。 */
+export async function resolveWorkspacePaths(paths) {
+  const resolved = await inspectWorkspacePaths(paths, true)
   const representatives = new Map()
   const aliases = []
   for (const result of resolved) {
@@ -67,4 +70,27 @@ export async function resolveWorkspacePaths(paths) {
     if (representative !== cwd) aliases.push([cwd, representative])
   }
   return Object.fromEntries(aliases)
+}
+
+/** 聚合使用同一 Host 上的真实目录身份，原生工作区仍持有自己的路径。 */
+export function createAggregateWorkspacePathsRoute() {
+  return {
+    path: '/api/aggregate/workspace-paths', methods: ['POST'], requestBody: 'buffered',
+    async fetch(request) {
+      const headers = { 'Cache-Control': 'no-store' }
+      const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
+      if (contentType !== 'application/json') return Response.json({ error: '只接受 JSON 请求。' }, { status: 415, headers })
+      const { paths } = await request.json().catch(() => null) ?? {}
+      if (!Array.isArray(paths)) return Response.json({ error: '缺少工作目录列表。' }, { status: 400, headers })
+      const resolved = await inspectWorkspacePaths(paths, false)
+      const aliases = await Promise.all(resolved.filter(Boolean).map(async ({ cwd, display, identity, resolvedPath }) => {
+        if (display === resolvedPath || display === cwd) return [cwd, display]
+        // 大小写替换只是目录项候选，只有设备和 inode 一致才采用。
+        const candidate = await stat(display, { bigint: true }).catch(() => null)
+        const sameDirectory = identity.ino !== 0n && candidate?.dev === identity.dev && candidate.ino === identity.ino
+        return [cwd, sameDirectory ? display : resolvedPath]
+      }))
+      return Response.json({ paths: Object.fromEntries(aliases) }, { headers })
+    },
+  }
 }

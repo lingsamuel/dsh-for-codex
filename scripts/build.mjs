@@ -27,6 +27,7 @@ const client = await build({
   bundle: true,
   format: 'cjs',
   jsx: 'automatic',
+  loader: { '.svg': 'dataurl' },
   // DSH 时间模块从 rrule 的 CommonJS 入口读取默认导出。
   alias: { rrule: 'rrule/dist/es5/rrule.js' },
   plugins: [await dshTrajectorySource(), await patchedDshSource('@deepseek-ai/dsh-client-ui-conversation', './dsh-queue.patch')],

@@ -68,6 +68,13 @@ test('ACP 刷新提示跟踪已装配来源的身份与名称', () => {
   assert.equal(acpSourcesChanged([agent], [{ ...agent, id: 'replacement' }]), true)
 })
 
+test('ACP 刷新提示跟踪来源品牌变化', () => {
+  const active = [{ id: agent.id, name: agent.name, brand: 'grok' }]
+  assert.equal(acpSourcesChanged(active, [{ ...agent, command: '/opt/bin/grok' }]), false)
+  assert.equal(acpSourcesChanged(active, [{ ...agent, command: 'claude-agent-acp' }]), true)
+  assert.equal(acpSourcesChanged(active, [agent]), true)
+})
+
 test('ACP 启动参数保留独立参数的空格、空字符串与转义', () => {
   assert.deepEqual(parseAcpArguments('["--name","with space","","say \\\"hello\\\"","one\\ntwo"]'),
     ['--name', 'with space', '', 'say "hello"', 'one\ntwo'])

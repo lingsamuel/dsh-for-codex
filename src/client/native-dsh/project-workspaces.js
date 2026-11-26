@@ -4,6 +4,7 @@ import { workspaceProjectId } from '../workspaces.js'
 import { renderArchiveSearch } from './archive-search.js'
 import { renderArchiveOrder } from './archive-order.js'
 import { codexDisplaySessionId, codexNativeWorkspaceId } from './codex-session-id.js'
+import { withAggregateWorkspaceView } from './aggregate-workspace-view.jsx'
 
 const sidebar = 'sidebar.workspaces'
 const locale = 'codex.workspace'
@@ -22,6 +23,7 @@ const labels = {
   },
 }
 const projectActions = new Set(['workspace/rename', 'workspace/delete', 'workspace/insertBefore'])
+const projectManagement = new Set(['workspace/rename', 'workspace/delete'])
 const projectIcon = 'codex.workspace.project'
 
 function installProjectIcons(ctx, aggregate) {
@@ -39,7 +41,7 @@ function installProjectIcons(ctx, aggregate) {
   })
 }
 
-function installDirectoryPromotion(ctx, catalog, t, nativeWorkspaceId) {
+function installDirectoryPromotion(ctx, catalog, t, nativeWorkspaceId, codexMember) {
   ctx.inject(['contextMenus', 'remoteAccess'], scope => {
     const { contextMenus } = scope
     const pending = new Set()
@@ -64,24 +66,55 @@ function installDirectoryPromotion(ctx, catalog, t, nativeWorkspaceId) {
       resolve({ workspaceId, path }) {
         if (!nativeWorkspaceId(workspaceId)?.startsWith('directory:')
           || !scope.remoteAccess.source('workspace', workspaceId, 'session/create').getSnapshot()) return []
-        return [{ id: 'promote', label: t('promote'), icon: { key: projectIcon }, disabled: pending.has(path), run: () => promote(path) }]
+        const cwd = codexMember?.(workspaceId)?.path ?? path
+        return [{ id: 'promote', label: t('promote'), icon: { key: projectIcon }, disabled: pending.has(cwd), run: () => promote(cwd) }]
       },
     }))
   })
 }
 
 /** 只有 Codex 已登记的项目可以持久化改名、移除与顺序。 */
-export function installProjectWorkspaces(ctx, catalog, aggregate = false) {
-  const nativeWorkspaceId = aggregate ? codexNativeWorkspaceId : id => id
+export function installProjectWorkspaces(ctx, catalog, aggregate = false, combined) {
+  const codexMember = combined && (id => combined.workspaceTargets(id).find(member => member.sourceId === 'codex' && !member.implicit))
+  const nativeWorkspaceId = codexMember ? id => codexMember(id)?.nativeId : aggregate ? codexNativeWorkspaceId : id => id
   ctx.effect(() => ctx.locale.register(locale, labels))
   const translate = ctx.locale.bind(locale)
-  installDirectoryPromotion(ctx, catalog, translate, nativeWorkspaceId)
+  installDirectoryPromotion(ctx, catalog, translate, nativeWorkspaceId, codexMember)
   installProjectIcons(ctx, aggregate)
   ctx.inject(['remoteAccess'], scope => scope.effect(() => {
     const access = scope.remoteAccess
     const source = access.source
     const unavailable = createSnapshotStore(false)
+    const aggregateAccess = new Map()
     function projectAccess(kind, id, action) {
+      if (kind === 'workspace' && combined?.workspaceTargets(id).length) {
+        const key = JSON.stringify([id, action])
+        if (!aggregateAccess.has(key)) {
+          const owner = this
+          const resolve = () => {
+            const target = projectManagement.has(action)
+              ? combined.manageWorkspace(id) : combined.workspaceIdentity(id)
+            return target ? source.call(owner, kind, target.nativeId, action) : unavailable
+          }
+          aggregateAccess.set(key, {
+            getSnapshot: () => resolve().getSnapshot(),
+            subscribe(listener) {
+              let current = resolve()
+              let stop = current.subscribe(listener)
+              const stopList = combined.workspaces.list.subscribe(() => {
+                const next = resolve()
+                if (current === next) return
+                stop()
+                current = next
+                stop = next.subscribe(listener)
+                listener()
+              })
+              return () => { stopList(); stop() }
+            },
+          })
+        }
+        return aggregateAccess.get(key)
+      }
       const workspaceId = kind === 'workspace' && nativeWorkspaceId(id)
       if (workspaceId && projectActions.has(action) && !workspaceProjectId(workspaceId)) return unavailable
       return source.call(this, kind, id, action)
@@ -90,7 +123,8 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false) {
     return () => { if (access.source === projectAccess) access.source = source }
   }))
 
-  if (!aggregate || globalThis.__DSH_CODEX_WEB_MODE__?.standalone) ctx.effect(() => {
+  const codexArchive = !aggregate || globalThis.__DSH_CODEX_WEB_MODE__?.standalone
+  if (combined || codexArchive) ctx.effect(() => {
     let current
     let restore
     function sync() {
@@ -101,11 +135,13 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false) {
       restore = undefined
       const Native = entry?.component
       if (!Native) return
-      function WorkspaceBrowser(props) {
+      function CodexWorkspaceBrowser(props) {
         return renderArchiveOrder(renderArchiveSearch(Native, {
           ...props, t: (key, ...args) => key === 'delete.desc' ? translate('remove', ...args) : props.t(key, ...args),
         }, catalog.search))
       }
+      const browser = codexArchive ? CodexWorkspaceBrowser : Native
+      const WorkspaceBrowser = combined ? withAggregateWorkspaceView(browser, combined) : browser
       entry.component = WorkspaceBrowser
       restore = () => { if (entry.component === WorkspaceBrowser) entry.component = Native }
     }

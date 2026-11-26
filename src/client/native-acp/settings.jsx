@@ -2,6 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconApiOutlineMedium, IconPlusOutlineRegular, Input, Menu, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from '@deepseek-ai/dsh-client-ui-settings-models/src/client/ModelsSection.module.css'
 import { useEffect, useId, useState, useSyncExternalStore } from 'react'
+import { acpAgentPresets } from '../../shared/acp-presets.js'
 import { leaveBlock } from '../web-mode.jsx'
 import { acpSourcesChanged, createAcpSettingsRequests, parseAcpArguments } from './settings-state.js'
 
@@ -36,10 +37,6 @@ const labels = {
     submission: 'Wait for the current submission to finish.', draft: 'Reloading will discard edits, model choices, or attachments kept only in this page. Continue?',
   },
 }
-const agentPresets = [
-  { id: 'grok', name: 'Grok', command: 'grok', args: ['--no-auto-update', 'agent', '--no-leader', 'stdio'], help: 'grokHelp' },
-  { id: 'claude', name: 'Claude Code', command: 'claude-agent-acp', args: [], help: 'claudeHelp' },
-]
 const requiredText = value => value.trim() || undefined
 const secretInput = { type: 'password', autoComplete: 'new-password' }
 
@@ -178,7 +175,7 @@ function AgentRow({ agent, mutate, disabled, t }) {
 
 function AddAgentMenu({ choose, disabled, t }) {
   const [open, setOpen] = useState(false)
-  const items = [...agentPresets.map(({ id, name }) => ({ id, label: name })), { id: 'custom', label: t('custom') }]
+  const items = [...acpAgentPresets.map(({ id, name }) => ({ id, label: name })), { id: 'custom', label: t('custom') }]
   return <div><Menu open={open} onClose={() => setOpen(false)} portal autoFocus items={items}
     onSelect={id => {
       setOpen(false)
@@ -271,7 +268,7 @@ function AcpSettings({ store, requests, activeSources, checkLeave, t }) {
       <ul className={css.rows}>
         {view.agents.map(agent => <AgentRow key={agent.id} {...{ agent, t }} mutate={requests.mutate} disabled={loading} />)}
       </ul>
-      {adding ? <AddAgent preset={agentPresets.find(({ id }) => id === adding)} t={t} mutate={requests.mutate}
+      {adding ? <AddAgent preset={acpAgentPresets.find(({ id }) => id === adding)} t={t} mutate={requests.mutate}
         disabled={loading} close={() => setAdding(null)} />
         : <AddAgentMenu choose={setAdding} disabled={loading} t={t} />}
     </>}

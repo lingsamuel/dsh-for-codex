@@ -7,6 +7,20 @@ export const nativeControllerPackages = {
 }
 export const codexClientReloadEvent = 'dsh-codex:client-reload'
 
+/** 第一次打开聚合页时继承原生查看偏好，此后各入口只整理自己的组。 */
+export function installAggregateWorkspaceStorage(local, prototype) {
+  const key = 'dsh.workspace.view.v5'
+  const aggregateKey = 'dsh.aggregate.workspace.view.v5'
+  const initial = local.getItem(key)
+  if (initial !== null && local.getItem(aggregateKey) === null) local.setItem(aggregateKey, initial)
+  for (const method of ['getItem', 'setItem', 'removeItem']) {
+    const original = prototype[method]
+    prototype[method] = function (name, ...args) {
+      return original.call(this, this === local && name === key ? aggregateKey : name, ...args)
+    }
+  }
+}
+
 /** 独立保存各入口的当前会话和终端。纯 Codex 页沿用原有草稿存储。 */
 export function installCodexStorageScope(local, prototype, mode = 'codex') {
   const closePrefix = 'dsh.terminal.close.v1.'

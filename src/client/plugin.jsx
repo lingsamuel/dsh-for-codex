@@ -7,6 +7,8 @@ import { installStartupPage, provideSessionSource } from './native-dsh/session-s
 import { createHarnessControllers } from './native-dsh/harness-controllers.js'
 import { withNativeControllers } from './native-dsh/native-controllers.js'
 import { installHarnessPicker } from './native-dsh/harness-picker.jsx'
+import { createAggregateWorkspacePaths } from './native-dsh/aggregate-workspace-paths.js'
+import { createAggregateWorkspaceOrder } from './native-dsh/aggregate-workspace-view.jsx'
 import { clearUnavailableChildSelection, readAggregateSelection } from './native-dsh/harness-selection.js'
 import { installWebMode } from './web-mode.jsx'
 import { webModePath } from '../shared/web-mode.js'
@@ -26,7 +28,22 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   const selected = readAggregateSelection()
   const displayId = selected?.subagentAddress?.childSessionId ?? selected?.sessionId
   const restore = displayId ? createSnapshotStore(false) : undefined
-  const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex')
+  const directories = sources.map(source => source.workspaces.list)
+  for (const { id: sourceId, sessions: { list } } of sources) {
+    directories.push({
+      getSnapshot() {
+        const { ids, byId } = list.getSnapshot()
+        return { items: ids.flatMap(id => {
+          const summary = byId[id]
+          return summary?.cwd && (sourceId === 'dsh' || summary.blank) ? [{ path: summary.cwd }] : []
+        }) }
+      },
+      subscribe: listener => list.subscribe(listener),
+    })
+  }
+  const paths = createAggregateWorkspacePaths(signal, directories)
+  const workspaceOrder = createAggregateWorkspaceOrder()
+  const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex', { paths, workspaceOrder })
   const { sourceId, nativeId } = combined.sessionIdentity(displayId)
   const selectedSource = sources.find(source => source.id === sourceId)
   if (!selectedSource.loadSession) restore?.set(true)
@@ -43,12 +60,12 @@ function installAggregatePage(ctx, signal, mode, open, native) {
       restore.set(true)
     })
   }
-  codex.installControls()
+  codex.installControls(combined)
   if (agents.length) {
     const ids = new Set(agents.map(agent => agent.id))
     installAcpControls(ctx, id => ids.has(combined.sessionIdentity(id).sourceId))
   }
-  installHarnessPicker(ctx, sources, combined.sessionIdentity)
+  installHarnessPicker(ctx, sources, combined)
 }
 
 export async function apply(ctx) {

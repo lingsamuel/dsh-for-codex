@@ -2,7 +2,7 @@ import { once, setMaxListeners } from 'node:events'
 import { isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { methods } from '@agentclientprotocol/sdk'
-import { acpAgentMetadata } from '../acp-configuration.mjs'
+import { acpAgentMetadata, acpAgentSource } from '../acp-configuration.mjs'
 import { AcpSession, acpSessionInfo } from './session.mjs'
 import { AcpHostError, openAcpTransport, publicAcpError } from './transport.mjs'
 
@@ -71,7 +71,7 @@ function createAgent(ownerSignal, subprocess, remove) {
   const changes = new EventTarget()
   setMaxListeners(0, changes)
   let configuration
-  let name
+  let source
   let startup
   let current
   let pendingWrites = 0
@@ -107,7 +107,7 @@ function createAgent(ownerSignal, subprocess, remove) {
     configuration = next
     startup = undefined
     if (next && next.enabled !== false) {
-      name = next.name
+      source = acpAgentSource(next)
       const { command, args = [], env = {} } = next
       startup = { command, args, env }
     }
@@ -233,7 +233,7 @@ function createAgent(ownerSignal, subprocess, remove) {
   }
 
   return { setConfiguration, session, create, list, watch, write,
-    get drainingName() { return !startup && busy() ? name : undefined },
+    get drainingSource() { return !startup && busy() ? source : undefined },
   }
 }
 
@@ -267,13 +267,13 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     return runtime
   }
 
-  /** 刷新后继续显示停用来源的在途操作，沿用最后一次启用时显示的名称。 */
+  /** 刷新后继续显示停用来源的在途操作，沿用最后一次启用时的展示信息。 */
   function drainingAgents() {
     const draining = []
     if (ownerSignal.aborted) return draining
-    for (const [id, runtime] of runtimes) {
-      const name = runtime.drainingName
-      if (name !== undefined) draining.push({ id, name })
+    for (const runtime of runtimes.values()) {
+      const source = runtime.drainingSource
+      if (source) draining.push(source)
     }
     return draining
   }

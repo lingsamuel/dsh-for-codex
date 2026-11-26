@@ -6,6 +6,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { abbreviateHomePath, relativizeToCwd } from '@deepseek-ai/dsh-util-workspace-path'
 import { useEffect, useRef, useState } from 'react'
 import { readPage, writeWorktreeAction } from '../api.js'
+import { nativeSessionCwd } from './catalog.js'
 
 const locale = 'codex.worktrees'
 const labels = {
@@ -190,7 +191,7 @@ function WorktreeButton({ sessionId, threadId, useSession, useProjection, useWor
   const home = useHost(facts => facts?.home)
   const draft = useSession(state => Boolean(state.blank))
   const local = useSession(state => Boolean(state.localDraft))
-  const cwd = useSessions(snapshot => snapshot.byId[sessionId]?.cwd)
+  const cwd = useSessions(snapshot => nativeSessionCwd(snapshot.byId[sessionId]))
   const thread = native ?? (local ? { id: threadId, cwd } : undefined)
   const canChange = useSession(state => state.openState === 'open' && !state.archived && !state.subagent && state.canAcceptDirectInput !== false)
   const active = useSession(state => state.live?.status?.type === 'active' || Boolean(state.pendingSubmissions?.length))

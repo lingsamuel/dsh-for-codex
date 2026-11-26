@@ -1,3 +1,4 @@
+import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { acpRequest } from './transport.js'
 
 /** 保留 argv 的每个元素，Host 启动 Agent 时不经过 Shell 拆词。 */
@@ -15,8 +16,11 @@ export function parseAcpArguments(text) {
 export function acpSourcesChanged(activeSources, agents) {
   if (!activeSources) return false
   const enabled = agents.filter(agent => agent.enabled)
-  const names = new Map(activeSources.map(({ id, name }) => [id, name]))
-  return enabled.length !== names.size || enabled.some(({ id, name }) => names.get(id) !== name)
+  const sources = new Map(activeSources.map(source => [source.id, source]))
+  return enabled.length !== sources.size || enabled.some(({ id, name, command }) => {
+    const source = sources.get(id)
+    return source?.name !== name || source?.brand !== acpAgentBrand(command)
+  })
 }
 
 /** 顺序提交设置编辑，避免同页的快速连续操作彼此耗掉版本。 */

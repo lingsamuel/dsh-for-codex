@@ -1,3 +1,5 @@
+import { acpAgentBrand } from '../shared/acp-presets.js'
+
 const sourceId = /^[a-z0-9_-]+$/i
 
 /** 只从 Host 的 Profile 配置读取启动参数，坏条目不影响其他会话来源。 */
@@ -25,6 +27,11 @@ export function readAcpAgents(configured, warn) {
 }
 
 /** 浏览器只能获得展示来源，不接收进程的命令、参数或环境。 */
+export function acpAgentSource({ id, name, command }) {
+  const brand = acpAgentBrand(command)
+  return { id, name, ...(brand && { brand }) }
+}
+
 export function acpAgentMetadata(agents) {
-  return agents.map(({ id, name }) => ({ id, name }))
+  return agents.map(acpAgentSource)
 }

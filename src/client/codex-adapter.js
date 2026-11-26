@@ -80,9 +80,9 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
         installCodexSchedule(schedule, signal, open)
       } else if (!aggregate) installCodexSchedule(ctx, signal, open)
     },
-    installControls() {
+    installControls(aggregateWorkspaces) {
       installTrajectory(ctx, aggregate)
-      installProjectWorkspaces(ctx, catalog, aggregate)
+      installProjectWorkspaces(ctx, catalog, aggregate, aggregateWorkspaces)
       installFileReferences(ctx, catalog.store, aggregate)
       installWorkspaceLinks(ctx, ownsSession)
       installHistoryDetails(ctx)

@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { setImmediate as settle } from 'node:timers/promises'
+import { build } from 'esbuild'
+
+const storeModule = 'data:text/javascript,' + encodeURIComponent(`
+  export function createSnapshotStore(value) {
+    const listeners = new Set()
+    return {
+      getSnapshot: () => value,
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+      set(next) { value = next; for (const listener of listeners) listener() },
+    }
+  }
+`)
+
+async function fixture(t) {
+  const { outputFiles } = await build({
+    entryPoints: ['src/client/native-dsh/aggregate-workspace-paths.js'],
+    bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent',
+    plugins: [{ name: 'dsh-snapshot-store', setup(builder) {
+      builder.onResolve({ filter: /^@deepseek-ai\/dsh-client-store$/ }, () => ({ path: storeModule, external: true }))
+    } }],
+  })
+  const { createAggregateWorkspacePaths } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'))
+  const { createSnapshotStore } = await import(storeModule)
+  const workspace = (...paths) => ({ items: paths.map(path => ({ path })) })
+  const original = { document: globalThis.document, window: globalThis.window }
+  globalThis.document = { baseURI: 'http://host.test/web/' }
+  const storage = new Map()
+  globalThis.window = { localStorage: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  } }
+  t.after(() => Object.assign(globalThis, original))
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const pending = Promise.withResolvers()
+    requests.push({ url: url.href, options, ...pending })
+    return pending.promise
+  })
+  const lifetimes = []
+  t.after(() => { for (const lifetime of lifetimes) lifetime.abort() })
+  function open(...stores) {
+    const lifetime = new AbortController()
+    lifetimes.push(lifetime)
+    const paths = createAggregateWorkspacePaths(lifetime.signal, stores)
+    return { paths, lifetime }
+  }
+  return { workspace, createSnapshotStore, requests, open }
+}
+
+test('目录变化取消旧的 Host 核对，保留已确认的别名', async t => {
+  const { workspace, createSnapshotStore, requests, open } = await fixture(t)
+  const base = createSnapshotStore(workspace('/alias', 'relative'))
+  const other = createSnapshotStore(workspace('/second'))
+  const { paths: aliases, lifetime } = open(base, other)
+  const updates = []
+  aliases.subscribe(() => updates.push(aliases.getSnapshot()))
+  await settle()
+  assert.equal(requests[0].url, 'http://host.test/web/api/aggregate/workspace-paths')
+  assert.deepEqual(JSON.parse(requests[0].options.body), { paths: ['/alias', '/second'] })
+  requests[0].resolve(Response.json({ paths: { '/alias': '/real' } }))
+  await settle()
+  assert.deepEqual(updates, [{ '/alias': '/real' }])
+
+  other.set(workspace('/late'))
+  await settle()
+  base.set(workspace('/new'))
+  await settle()
+  assert.equal(requests[1].options.signal.aborted, true)
+  requests[2].resolve(Response.json({ paths: { '/new': '/new-real' } }))
+  requests[1].resolve(Response.json({ paths: { '/alias': '/stale' } }))
+  await settle()
+  assert.deepEqual(aliases.getSnapshot(), { '/alias': '/real', '/new': '/new-real' })
+
+  other.set(workspace())
+  await settle()
+  requests[3].reject(new Error('Host 未连接'))
+  await settle()
+  assert.deepEqual(aliases.getSnapshot(), { '/alias': '/real', '/new': '/new-real' })
+  base.set(workspace('/new'))
+  await settle()
+  assert.equal(requests.length, 5)
+  lifetime.abort()
+  assert.equal(requests[4].options.signal.aborted, true)
+})
+
+test('页面重开恢复已核对的别名，Host 确认原路径后删除旧别名', async t => {
+  const { workspace, createSnapshotStore, requests, open } = await fixture(t)
+  const base = createSnapshotStore(workspace('/alias', '/physical', '/fallback'))
+  const first = open(base)
+  requests[0].resolve(Response.json({ paths: { '/alias': '/physical', '/physical': '/physical' } }))
+  await settle()
+  first.lifetime.abort()
+
+  const second = open(base)
+  assert.deepEqual(second.paths.getSnapshot(), { '/alias': '/physical' })
+  requests[1].resolve(Response.json({ paths: {} }))
+  await settle()
+  assert.deepEqual(second.paths.getSnapshot(), { '/alias': '/physical' })
+  second.lifetime.abort()
+
+  const third = open(base)
+  requests[2].resolve(Response.json({ paths: { '/alias': '/alias' } }))
+  await settle()
+  assert.deepEqual(third.paths.getSnapshot(), {})
+  third.lifetime.abort()
+
+  assert.deepEqual(open(base).paths.getSnapshot(), {})
+})

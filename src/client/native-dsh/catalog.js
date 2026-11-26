@@ -27,11 +27,16 @@ export async function openCodexThread(catalog, navigation, threadId, signal, dis
   navigation?.openSession(displaySessionId(threadId))
 }
 
+/** 聚合草稿为原生导航提供规范目录，执行仍使用来源实际的工作目录。 */
+export function nativeSessionCwd(summary) {
+  return summary?.nativeCwd ?? summary?.cwd
+}
+
 /** 网页草稿编辑器按当前工作目录查询，原生会话仍由 Host 解析线程 ID。 */
 export function sessionReadScope(sessions, id, selected, threadId = id) {
   const state = sessions?.binding(id)?.session.getSnapshot?.()
   if (state?.localDraft !== true && selected?.localDraft !== true) return { threadId }
-  const cwd = sessions?.list?.getSnapshot().byId[id]?.cwd || selected?.cwd
+  const cwd = nativeSessionCwd(sessions?.list?.getSnapshot().byId[id]) || selected?.cwd
   return cwd ? { cwd } : undefined
 }
 
@@ -82,12 +87,14 @@ export function projectCatalog({ projects, threads, selected, workspacePaths, bu
     // DSH 面包屑沿摘要中的直接父级逐级向上查找。
     const address = subagentAddress(thread)
     const title = (address && subagentPath(thread)) || threadTitle(thread)
+    const workspacePath = workspacePaths?.[thread.cwd]
     return [thread.id, {
       id: thread.id,
       title,
       displayTitle: title,
       ...(address && { origin: 'subagent', parentId: address.parentSessionId }),
       cwd: thread.cwd || undefined,
+      ...(thread.blank && workspacePath && workspacePath !== thread.cwd && { workspacePath }),
       running: thread.status?.type === 'active',
       retainedBy: selected?.id === thread.id ? mainRetention : noRetention,
       blank: Boolean(thread.blank) && thread.status?.type === 'idle',
@@ -108,6 +115,7 @@ export function projectCatalog({ projects, threads, selected, workspacePaths, bu
     return [{
       workspaceId: key,
       path,
+      ...(group.roots.length > 1 && { roots: group.roots }),
       title: group.name,
       sessionIds: group.threads.map(thread => thread.id),
       ...workspaceTimes(group, key.startsWith('project:')),

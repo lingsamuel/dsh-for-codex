@@ -197,7 +197,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   }
   ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {
-    id: agent.id, name: agent.name, sessions, workspaces, capabilities,
+    id: agent.id, name: agent.name, brand: agent.brand, sessions, workspaces, capabilities,
     start: () => refresh().catch(() => {}),
     async loadSession(id, requestSignal) {
       requestSignal?.throwIfAborted()

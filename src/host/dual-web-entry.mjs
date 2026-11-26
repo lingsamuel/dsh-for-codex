@@ -1,5 +1,5 @@
 import pkg from '../../package.json' with { type: 'json' }
-import { codexClientReloadEvent, conflictingClientPackages, installCodexStorageScope, installCodexGraphSync,
+import { codexClientReloadEvent, conflictingClientPackages, installAggregateWorkspaceStorage, installCodexStorageScope, installCodexGraphSync,
   isolateNativeControllerEntries, nativeControllerPackages, selectCodexBoot } from '../shared/dual-web-entry.js'
 import { webModeFor } from '../shared/web-mode.js'
 import { createModeLoading, getModeBrandPieces, modeHandoffKey, modeHandoffStyles, showModeHandoff } from '../shared/web-mode-handoff.js'
@@ -58,6 +58,7 @@ export function installDualWebEntry(ctx, state, getAcpSources = () => ({})) {
             globalThis.__DSH_NATIVE_CONTROLLER_SCOPES__ = (${isolateNativeControllerEntries.toString()})(entries, controllers);
           } : undefined);
         try {
+          if (aggregate) (${installAggregateWorkspaceStorage.toString()})(window.localStorage, Storage.prototype);
           globalThis.__DSH_RESUME_TERMINAL_CLOSES__ =
             (${installCodexStorageScope.toString()})(window.localStorage, Storage.prototype, status.mode);
         } catch {}
@@ -77,6 +78,9 @@ export function installStandaloneAcpEntry(ctx, getAcpSources) {
         const hasSources = status.acpAgents.length || status.drainingAcpAgents?.length;
         status.mode = hasSources && requested !== 'codex' ? 'aggregate' : 'codex';
         globalThis.__DSH_CODEX_WEB_MODE__ = status;
+        if (status.mode === 'aggregate') try {
+          (${installAggregateWorkspaceStorage.toString()})(window.localStorage, Storage.prototype);
+        } catch {}
       })();
     ` })
   }))

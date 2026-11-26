@@ -105,7 +105,7 @@ async function fixture(t) {
     url.search = query.toString()
     return fetch(url, { signal })
   })
-  const aggregate = createHarnessControllers([native, source])
+  const aggregate = createHarnessControllers([native, source], undefined, native.id, { workspaceOrder: createSnapshotStore([]) })
   root.provide('sessions', aggregate.sessions)
   root.provide('workspaces', aggregate.workspaces)
   const conversation = new UiConversation(root, aggregate.sessions)

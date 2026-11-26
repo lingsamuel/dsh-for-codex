@@ -3,6 +3,7 @@ import { useId, useState } from 'react'
 import { CommandButton, CommandModal, commandUnavailable, fieldLayout, textAreaStyle, useCommandAction, useCommandInfo } from './command-action.jsx'
 import { ExportCommand } from './session-export.jsx'
 import { GoalBudget } from './goal-command.jsx'
+import { nativeSessionCwd } from './catalog.js'
 
 const reviewValues = { uncommittedChanges: null, baseBranch: 'branch', commit: 'sha', custom: 'instructions' }
 const reviewChoice = { display: 'flex', alignItems: 'center', gap: 8 }
@@ -16,7 +17,7 @@ function Terminals({ terminals, t }) {
 }
 
 function Status({ info, sessionId, threadId, useSessions, useProjection, t }) {
-  const cwd = useSessions(sessions => sessions.byId[sessionId]?.cwd)
+  const cwd = useSessions(sessions => nativeSessionCwd(sessions.byId[sessionId]))
   const usage = useProjection('contextPressure')
   return <dl>
     <dt>{t('session')}</dt><dd><code>{threadId}</code></dd>

@@ -2,6 +2,7 @@ import { codexFileScopePrefix } from '../../shared/dual-web-entry.js'
 import { isLocalSessionId } from '../../shared/local-session.js'
 import { codexNativeSessionId } from './codex-session-id.js'
 import { replaceMethod } from './replace-method.js'
+import { nativeSessionCwd } from './catalog.js'
 
 /** 复用原生文件服务。双入口标记 Codex 来源，网页草稿另外携带已选目录。 */
 export function installCodexFileScope(ctx, sharedWeb = true, aggregate = false) {
@@ -15,7 +16,7 @@ export function installCodexFileScope(ctx, sharedWeb = true, aggregate = false) 
       release.push(replaceMethod(files, name, (sessionId, ...args) => {
         const sourceId = aggregate ? codexNativeSessionId(sessionId) : sessionId
         if (sourceId === undefined) return invoke.call(files, sessionId, ...args)
-        const cwd = isLocalSessionId(sourceId) ? scope.sessions.list.getSnapshot().byId[sessionId]?.cwd : undefined
+        const cwd = isLocalSessionId(sourceId) ? nativeSessionCwd(scope.sessions.list.getSnapshot().byId[sessionId]) : undefined
         const id = cwd ? `${sourceId}:${cwd}` : sourceId
         return invoke.call(files, prefix + id, ...args)
       }))

@@ -23,6 +23,25 @@ class Storage {
   key(index) { return [...this.records.keys()][index] ?? null }
 }
 
+test('首次聚合继承原有工作区偏好，后续写入与原有页面隔离', async () => {
+  const { installAggregateWorkspaceStorage } = await import('../src/shared/dual-web-entry.js')
+  const key = 'dsh.workspace.view.v5'
+  const native = new Storage()
+  class AggregateStorage extends Storage {}
+  const aggregate = new AggregateStorage()
+  aggregate.records = native.records
+  native.setItem(key, '{"orderBy":"manual"}')
+  installAggregateWorkspaceStorage(aggregate, AggregateStorage.prototype)
+  assert.equal(aggregate.getItem(key), native.getItem(key))
+  aggregate.setItem(key, '{"orderBy":"updated"}')
+  assert.equal(native.getItem(key), '{"orderBy":"manual"}')
+  class ReopenedStorage extends Storage {}
+  const reopened = new ReopenedStorage()
+  reopened.records = native.records
+  installAggregateWorkspaceStorage(reopened, ReopenedStorage.prototype)
+  assert.equal(reopened.getItem(key), '{"orderBy":"updated"}')
+})
+
 test('共存页各自搜集待关闭终端，保留原来的终端 shell 偏好', async () => {
   const { installCodexStorageScope } = await import('../src/shared/dual-web-entry.js')
   class ModeStorage extends Storage {}
