@@ -101,6 +101,14 @@ function isModeTrigger(node) {
   return node instanceof Element && Boolean(node.closest('[data-codex-mode-trigger]'))
 }
 
+function finishDrawerScroll({ target }) {
+  if (!(target instanceof HTMLElement) || !target.matches('[data-sidebar-drawer] [data-sidebar-scrollport]')) return
+  const remaining = target.scrollHeight - target.clientHeight - target.scrollTop
+  // 缩放后的触摸滚动可能停在最后一个像素之前，加上尺寸取整会产生约 2px 的尾差。
+  // 让浏览器将位置钳制到真实底部，使原生 scroll-state 查询把滚动交给工作区列表。
+  if (target.scrollTop > 0 && Math.abs(remaining) <= 2) target.scrollTop = target.scrollHeight
+}
+
 function ModeChanged({ state, reload, t }) {
   const { error, reloadRequired, stale } = useSyncExternalStore(state.subscribe, state.getSnapshot)
   if (!stale) return null
@@ -312,6 +320,7 @@ export function installWebMode(ctx, initial, hasModelDraft) {
   ctx.effect(() => {
     window.addEventListener(codexClientReloadEvent, () => publish(state.getSnapshot()), { signal: controller.signal })
     window.addEventListener('focus', refresh, { signal: controller.signal })
+    window.addEventListener('scrollend', finishDrawerScroll, { capture: true, signal: controller.signal })
     window.addEventListener('pageshow', event => {
       if (!event.persisted) return
       releaseInputs?.()
