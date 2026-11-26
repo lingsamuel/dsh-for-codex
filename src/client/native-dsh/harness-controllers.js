@@ -120,21 +120,23 @@ function projectBindings(sourceId, baseId) {
 
 /** 给 DSH 界面提供一个目录和导航契约，引用和写操作由各来源自己持有。 */
 export function createHarnessControllers(sources, restore, baseId,
-  { paths = noPaths, workspaceOrder: order }) {
+  { paths = noPaths, workspaceOrder: order, namespaceBase = false }) {
   baseId ??= nativeSource
+  const rawBase = namespaceBase ? null : baseId
   const owners = new Map(sources.map(source => [source.id, { ...source,
-    sessionId: id => harnessSessionId(source.id, id, baseId),
+    sessionId: id => harnessSessionId(source.id, id, rawBase),
     workspaceId: id => baseId === 'codex' && source.id !== baseId
-      ? standaloneExternalWorkspacePrefix + harnessSessionId(source.id, id, baseId) : harnessSessionId(source.id, id, baseId),
-    projectBinding: projectBindings(source.id, baseId),
+      ? standaloneExternalWorkspacePrefix + harnessSessionId(source.id, id, rawBase) : harnessSessionId(source.id, id, rawBase),
+    projectBinding: projectBindings(source.id, rawBase),
   }]))
   const native = owners.get(baseId)
   const external = [...owners.values()].filter(source => source.id !== baseId)
   const all = [native, ...external]
+  const namespaced = namespaceBase ? all : external
   const presets = new Map(all.map(source => [harnessPresetId(source.id), source]))
 
   function sessionIdentity(id) {
-    const source = typeof id === 'string' && external.find(source => id.startsWith(sourcePrefix(source.id)))
+    const source = typeof id === 'string' && namespaced.find(source => id.startsWith(sourcePrefix(source.id)))
     return source ? { sourceId: source.id, nativeId: id.slice(sourcePrefix(source.id).length) }
       : { sourceId: baseId, nativeId: id }
   }
@@ -177,7 +179,7 @@ export function createHarnessControllers(sources, restore, baseId,
     const aliases = other.pop() ?? {}
     const ready = restore ? other.pop() : true
     const projected = other.map((snapshot, index) => projectList(snapshot, external[index].id, external[index].sessionId))
-    const snapshots = [dsh, ...projected]
+    const snapshots = [namespaceBase ? projectList(dsh, native.id, native.sessionId) : dsh, ...projected]
     const byId = Object.assign({}, ...snapshots.map(snapshot => snapshot.byId))
     for (const [id, row] of Object.entries(byId)) {
       const cwd = row.blank && (Object.hasOwn(aliases, row.cwd) ? aliases[row.cwd] : row.workspacePath)
@@ -280,7 +282,7 @@ export function createHarnessControllers(sources, restore, baseId,
       request = { ...target, parentSessionId: parentId, childSessionId: childId }
     }
     const reference = source.sessions.retain(request, options)
-    if (source === native) return reference
+    if (source.id === rawBase) return reference
     const ready = reference.ready.then(source.projectBinding)
     void ready.catch(() => {})
     const release = () => reference.release()
@@ -320,7 +322,7 @@ export function createHarnessControllers(sources, restore, baseId,
     subagentAddress(id) {
       const [source, raw] = own(id)
       const address = source.sessions.subagentAddress(raw)
-      return source === native ? address : projectAddress(address, source.sessionId)
+      return source.id === rawBase ? address : projectAddress(address, source.sessionId)
     },
     refreshProjections(id) {
       const [source, raw] = own(id)
@@ -365,10 +367,13 @@ export function createHarnessControllers(sources, restore, baseId,
       return source.sessionId(created)
     },
     searchResultLimit: all.reduce((sum, source) => sum + source.sessions.searchResultLimit, 0),
-    async search(query, signal) {
+    async search(query, signal, { sourceIds, archivedFilter } = {}) {
       signal?.throwIfAborted()
-      const results = await Promise.allSettled(all.map(async source => {
-        const result = await source.sessions.search(query, signal)
+      const candidates = sourceIds === undefined ? all : all.filter(source => sourceIds.has(source.id))
+      if (!candidates.length) return { ok: true, value: { items: [], hasMore: false } }
+      const results = await Promise.allSettled(candidates.map(async source => {
+        const result = source.id === 'codex' && archivedFilter !== undefined
+          ? await source.sessions.search(query, signal, archivedFilter) : await source.sessions.search(query, signal)
         if (!result.ok) return result
         return { ok: true, value: { ...result.value, items: result.value.items.map(item => ({
           ...item, sessionId: source.sessionId(item.sessionId),

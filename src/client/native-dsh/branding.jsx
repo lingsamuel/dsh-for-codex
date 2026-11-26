@@ -1,7 +1,7 @@
 // Codex 图标取自 agentsmd/agents.md 的 public/logos/codex.svg。
-export function CodexBrandMark({ size, title }) {
+export function CodexBrandMark({ size, title, className }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Codex">
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" role="img" aria-label="Codex" className={className}>
       {title && <title>{title}</title>}
       <path d="M16.0005 13.5992C16.4972 13.5995 16.9007 14.0029 16.9009 14.4996C16.9009 14.9965 16.4974 15.3997 16.0005 15.4H13.0005C12.5035 15.4 12.1002 14.9967 12.1002 14.4996C12.1004 14.0027 12.5036 13.5992 13.0005 13.5992H16.0005Z" />
       <path d="M8.03765 8.72811C8.46377 8.47284 9.01638 8.61074 9.27203 9.03671L10.6177 11.2789C10.8836 11.7221 10.8834 12.277 10.6177 12.7203L9.27203 14.9625C9.01633 15.3887 8.46385 15.5267 8.03765 15.2711C7.61143 15.0153 7.47333 14.4629 7.72906 14.0367L8.95074 11.9996L7.72906 9.96249C7.47341 9.53628 7.61146 8.98382 8.03765 8.72811Z" />

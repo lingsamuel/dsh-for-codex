@@ -51,7 +51,7 @@ async function sourceModule() {
   return import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text + '\n//# sourceURL=acp-assembly-test.mjs').toString('base64')}`)
 }
 
-async function fixture(t) {
+async function fixture(t, singleSource = false) {
   const { createAcpAdapter, createHarnessControllers, Context, UiConversation, ConversationController, ComposerBlockRegistry,
     registerMessageConversationNode, registerAssistantConversationNode, registerTurnTailConversationNode,
     registerChatConversationView } = await sourceModule()
@@ -79,7 +79,7 @@ async function fixture(t) {
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
     }
     if (url.pathname === '/web/api/acp/action') {
-      if (content.action === 'new') return Response.json({ session: { sessionId: 'new-raw', cwd } })
+      if (content.action === 'new') return Response.json({ session: { sessionId: 'new-raw', cwd: content.cwd } })
       if (content.action === 'prompt' && rejectNextPrompt) {
         rejectNextPrompt(content)
         rejectNextPrompt = undefined
@@ -99,13 +99,15 @@ async function fixture(t) {
     scopeOf() {}, searchResultLimit: 0,
   } }
   const agent = { id: 'grok', name: 'Grok' }
-  const source = createAcpAdapter(root, lifecycle.signal, agent, nativeWorkspaces, (kind, query, signal) => {
+  const source = createAcpAdapter(root, lifecycle.signal, agent, singleSource ? undefined : nativeWorkspaces, (kind, query, signal) => {
     assert.equal(kind, 'acp')
     const url = new URL('api/acp/watch', globalThis.document.baseURI)
     url.search = query.toString()
     return fetch(url, { signal })
   })
-  const aggregate = createHarnessControllers([native, source], undefined, native.id, { workspaceOrder: createSnapshotStore([]) })
+  const aggregate = singleSource ? createHarnessControllers([source], undefined, source.id,
+    { workspaceOrder: createSnapshotStore([]), namespaceBase: true })
+    : createHarnessControllers([native, source], undefined, native.id, { workspaceOrder: createSnapshotStore([]) })
   root.provide('sessions', aggregate.sessions)
   root.provide('workspaces', aggregate.workspaces)
   const conversation = new UiConversation(root, aggregate.sessions)
@@ -137,6 +139,20 @@ async function fixture(t) {
   }
   return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt }
 }
+
+test('独立 ACP 页面登记工作目录并路由到唯一 Agent，展示身份仍隔离原生 DSH ID', async t => {
+  const { aggregate, calls } = await fixture(t, true)
+  assert.deepEqual(aggregate.sessions.list.getSnapshot().ids, [`grok:${rawId}`])
+  const path = `${cwd}/independent-workspace`
+  const workspace = await aggregate.workspaces.create({ path })
+  assert.equal(workspace.path, path)
+  assert.notEqual(workspace.workspaceId, path)
+  const newId = await aggregate.sessions.create({ workspaceId: workspace.workspaceId })
+  assert.equal(newId, 'grok:new-raw')
+  assert.deepEqual(calls.find(([, value]) => value?.action === 'new'), [
+    '/web/api/acp/action', { agentId: 'grok', action: 'new', cwd: path },
+  ])
+})
 
 test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用原生对话视图', async t => {
   const { aggregate, conversation, calls, emit } = await fixture(t)

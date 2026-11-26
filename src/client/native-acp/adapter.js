@@ -1,4 +1,5 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { acpFailure, createAcpSession } from './session.js'
 import { acpRequest } from './transport.js'
 
@@ -39,12 +40,19 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   const workspaceList = createSnapshotStore({ items: [], phase: 'pending', state: 'loading', error: null,
     archivedSessionIds: [], pinnedSessionIds: [] })
   const capabilities = createSnapshotStore(undefined)
+  const chosenDirectories = nativeWorkspaces ? undefined
+    : createSnapshotStore([], { persist: { name: `dsh.acp.${agent.id}.workspace-paths` } })
   let refreshWork
   let catalogError = null
   let phase = 'pending'
 
   function publish() {
-    const native = new Map(nativeWorkspaces.list.getSnapshot().items.map(row => [row.path, row]))
+    const native = new Map((nativeWorkspaces?.list.getSnapshot().items ?? []).map(row => [row.path, row]))
+    function groupFor(path, timestamp) {
+      const time = new Date(timestamp).toISOString()
+      return { workspaceId: path, path, title: native.get(path)?.title ?? directoryTitle(path),
+        createdAt: time, updatedAt: time, sessionIds: [] }
+    }
     const rows = [...infos.values()].map(({ sessionId, cwd, title, updatedAt, blank, running }) => ({
       id: sessionId, cwd, ...(title && { title }), displayTitle: title || directoryTitle(cwd),
       updatedAt: Date.parse(updatedAt) || 0, blank: Boolean(blank), running: Boolean(running),
@@ -54,12 +62,13 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     for (const row of rows) {
       let group = groups.get(row.cwd)
       if (!group) {
-        const time = new Date(row.updatedAt).toISOString()
-        group = { workspaceId: row.cwd, path: row.cwd, title: native.get(row.cwd)?.title ?? directoryTitle(row.cwd),
-          createdAt: time, updatedAt: time, sessionIds: [] }
+        group = groupFor(row.cwd, row.updatedAt)
         groups.set(row.cwd, group)
       }
       group.sessionIds.push(row.id)
+    }
+    for (const path of chosenDirectories?.getSnapshot() ?? []) {
+      if (!groups.has(path)) groups.set(path, groupFor(path, 0))
     }
     workspaceList.set({ items: [...groups.values()], phase,
       state: catalogError ? 'error' : phase === 'pending' ? 'loading' : 'idle',
@@ -192,12 +201,21 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   }
   const workspaces = {
     list: workspaceList, initializeDefault: async () => undefined,
-    create: unavailable, rename: unavailable, delete: unavailable, insertBefore: unavailable,
+    create: chosenDirectories ? async ({ path }) => {
+      if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path)) throw new Error('请先选择新会话的工作目录。')
+      const previous = chosenDirectories.getSnapshot()
+      if (!previous.includes(path)) {
+        chosenDirectories.set([...previous, path])
+        publish()
+      }
+      return workspaceList.getSnapshot().items.find(row => row.path === path)
+    } : unavailable,
+    rename: unavailable, delete: unavailable, insertBefore: unavailable,
     archiveSession: unavailable, unarchiveSession: unavailable, pinSession: unavailable, unpinSession: unavailable,
   }
-  ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
+  if (nativeWorkspaces) ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {
-    id: agent.id, name: agent.name, brand: agent.brand, sessions, workspaces, capabilities,
+    id: agent.id, name: agent.name, brand: agent.brand, kind: 'acp', sessions, workspaces, capabilities,
     start: () => refresh().catch(() => {}),
     async loadSession(id, requestSignal) {
       requestSignal?.throwIfAborted()

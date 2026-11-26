@@ -12,7 +12,8 @@ function findSearchInput(element, placeholder) {
 /** 沿用 DSH 搜索界面，仅替换归档命中的导航，并跟随当前的归档筛选。 */
 export function renderArchiveSearch(Native, props, search) {
   const filter = props.useStore(state => state.archivedFilter ?? 'default')
-  const searchSessions = useCallback((query, signal) => search(query, signal, filter), [search, filter])
+  const searchArchive = useCallback((query, signal) => search(query, signal, filter), [search, filter])
+  const searchSessions = search ? searchArchive : props.searchSessions
   if (typeof Native !== 'function') return createElement(Native, { ...props, searchSessions })
   const view = Native({ ...props, searchSessions })
   if (!isValidElement(view)) return view

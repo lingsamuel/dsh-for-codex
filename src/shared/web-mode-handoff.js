@@ -126,20 +126,23 @@ export function beginModeLoading(label) {
 }
 
 function capturePiece(kind, node) {
-  const svg = node?.querySelector('svg')
-  if (!svg) return
+  const graphic = node?.querySelector('svg, img')
+  const text = !graphic && node?.querySelector('[data-codex-mode-word-text]')
+  const element = graphic || text
+  if (!element) return
   const { x, y, width, height } = node.getBoundingClientRect()
   if (!width || !height || x + width <= 0 || y + height <= 0) return
-  const box = svg.getBoundingClientRect()
-  const style = getComputedStyle(svg)
-  const picture = svg.cloneNode(true)
+  const box = element.getBoundingClientRect()
+  const piece = { kind, x, y, width, height, image: { x: box.x - x, y: box.y - y, width: box.width, height: box.height } }
+  const style = getComputedStyle(element)
+  if (text) return { ...piece, text: text.textContent, font: style.font, color: style.color, letterSpacing: style.letterSpacing }
+  if (graphic.localName === 'img') return { ...piece, src: graphic.currentSrc || graphic.src }
+  const picture = graphic.cloneNode(true)
   picture.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
   picture.style.color = style.color
   picture.style.setProperty('--dsw-alias-label-primary-inverted', style.getPropertyValue('--dsw-alias-label-primary-inverted'))
   return {
-    kind,
-    x, y, width, height,
-    image: { x: box.x - x, y: box.y - y, width: box.width, height: box.height },
+    ...piece,
     // 浏览器把它作为图片载入。不会把跨文档数据作为 HTML 插入。
     src: 'data:image/svg+xml,' + encodeURIComponent(picture.outerHTML),
   }
@@ -217,16 +220,24 @@ export function showModeHandoff(key, mode, readBrand, createLoading) {
   }
   const retained = new Map()
   for (const piece of Array.isArray(handoff.pieces) ? handoff.pieces : []) {
-    if (!piece?.image || typeof piece.src !== 'string' || !piece.src.startsWith('data:image/svg+xml,')) continue
+    if (!piece?.image) continue
+    const isText = typeof piece.text === 'string'
+    if (!isText && (typeof piece.src !== 'string' || !/^data:image\/svg\+xml(?:;base64)?,/i.test(piece.src))) continue
     const crop = document.createElement('div')
     crop.style.position = 'absolute'
     crop.style.overflow = 'hidden'
     position(crop, piece)
-    const picture = document.createElement('img')
-    picture.alt = ''
+    const picture = document.createElement(isText ? 'span' : 'img')
     picture.style.position = 'absolute'
     position(picture, piece.image)
-    picture.src = piece.src
+    if (isText) {
+      picture.textContent = piece.text
+      Object.assign(picture.style, { font: piece.font, color: piece.color, letterSpacing: piece.letterSpacing,
+        overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' })
+    } else {
+      picture.alt = ''
+      picture.src = piece.src
+    }
     crop.append(picture)
     cover.append(crop)
     retained.set(piece.kind, { crop, piece })

@@ -1,21 +1,22 @@
 import { useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { Button, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronDownOutlineRegular, Menu, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import pkg from '../../package.json' with { type: 'json' }
 import { codexClientReloadEvent } from '../shared/dual-web-entry.js'
-import { canKeepWebPage, webModeFor, webModePath } from '../shared/web-mode.js'
+import { acpModeAgentId, canKeepWebPage, webModeFor, webModePath } from '../shared/web-mode.js'
 import { beginModeLoading, saveModeHandoff } from '../shared/web-mode-handoff.js'
 import { installModeBrand, playModeBrand } from './native-dsh/mode-brand.jsx'
 import { sessionLoadingCopy } from './native-dsh/session-source.jsx'
+import { SourceMark } from './native-dsh/source-brand.jsx'
 
 const workspaceSlot = 'sidebar.workspaces'
 const pluginSlot = 'plugins.bundle.config'
 const locale = 'codex.webMode'
 const copy = {
   zh: {
-    mode: '启用 Codex 模式', switchDsh: '切换到 DSH', settings: 'Web 模式', exclusive: 'Codex 独占',
-    exclusiveHelp: '所有标签页统一进入 Codex，隐藏侧栏模式开关。',
-    coexist: '允许标签页使用不同模式', coexistHelp: '各标签页可打开 DSH、Codex 或聚合页面。',
+    mode: 'Web 模式', modeLabel: 'Web 模式：', aggregate: '聚合', settings: 'Web 模式', exclusive: 'Codex 独占',
+    exclusiveHelp: '所有标签页统一进入 Codex，隐藏侧栏模式菜单。',
+    coexist: '允许标签页使用不同模式', coexistHelp: '各标签页可打开聚合、DSH、Codex 或 ACP Agent 的独立页面。',
     openDsh: '在新标签页打开 DSH', openCodex: '在新标签页打开 Codex', openAggregate: '在新标签页打开聚合',
     reload: '重新加载', changed: '实例模式已改变，请重新加载当前页面。',
     pluginChanged: 'DSH Codex 插件已变更，请重新加载当前页面。',
@@ -25,9 +26,9 @@ const copy = {
     draft: '切换会放弃只保存在当前页面的编辑、模型选择或附件。是否继续？',
   },
   en: {
-    mode: 'Enable Codex mode', switchDsh: 'Switch to DSH', settings: 'Web mode', exclusive: 'Codex only',
-    exclusiveHelp: 'Open every tab in Codex and hide the sidebar mode switch.',
-    coexist: 'Allow different modes in each tab', coexistHelp: 'Open DSH, Codex, or the combined view in individual tabs.',
+    mode: 'Web mode', modeLabel: 'Web mode: ', aggregate: 'Aggregate', settings: 'Web mode', exclusive: 'Codex only',
+    exclusiveHelp: 'Open every tab in Codex and hide the sidebar mode menu.',
+    coexist: 'Allow different modes in each tab', coexistHelp: 'Each tab can open Aggregate, DSH, Codex, or an individual ACP Agent.',
     openDsh: 'Open DSH in a new tab', openCodex: 'Open Codex in a new tab', openAggregate: 'Open combined view in a new tab',
     reload: 'Reload', changed: 'The instance mode changed. Reload this page to continue.',
     pluginChanged: 'The DSH Codex plugin changed. Reload this page to continue.',
@@ -57,20 +58,47 @@ export function leaveBlock(ctx, hasModelDraft) {
   return unsaved ? 'draft' : undefined
 }
 
-function SidebarMode({ wide, state, change, t }) {
-  const { available, exclusive, mode, pending, error, stale } = useSyncExternalStore(state.subscribe, state.getSnapshot)
-  const label = t('mode')
+function modeSources({ standalone, acpAgents = [] }, t) {
+  return [
+    { id: 'aggregate', name: t('aggregate') },
+    ...(!standalone ? [{ id: 'dsh', name: 'DeepSeek Harness' }] : []),
+    { id: 'codex', name: 'Codex' },
+    ...acpAgents.map(agent => ({ ...agent, id: `acp:${agent.id}`, kind: 'acp' })),
+  ]
+}
+
+function SidebarMode({ wide, state, menu, change, t }) {
+  const current = useSyncExternalStore(state.subscribe, state.getSnapshot)
+  const { available, exclusive, mode, pending, error, stale } = current
+  const { open, anchorRef } = useSyncExternalStore(menu.state.subscribe, menu.state.getSnapshot)
+  const sources = modeSources(current, t)
+  const source = sources.find(item => item.id === mode)
   return <>
     {available && !exclusive && !stale && <div style={{ ...row, padding: '6px 12px', justifyContent: wide ? 'space-between' : 'center' }}>
-      {wide && <span>{label}</span>}
-      <Switch checked={mode === 'codex'} disabled={pending} label={label} title={label}
-        onChange={value => change('defaultMode', value ? 'codex' : 'dsh')} />
+      <Button size="sm" variant="ghost" disabled={pending} icon={source && <SourceMark source={source} size={16} />}
+        aria-haspopup="menu" aria-expanded={open} aria-label={source ? t('modeLabel') + source.name : t('mode')}
+        title={source ? t('modeLabel') + source.name : t('mode')} data-codex-mode-trigger=""
+        onClick={event => menu.toggle(event.currentTarget)}>
+        {wide && source?.name}
+        {wide && <IconChevronDownOutlineRegular size={12} aria-hidden="true" />}
+      </Button>
+      <span hidden>
+        <Menu open={open} anchor={null} anchorRef={anchorRef} portal autoFocus selectedId={mode}
+          side={wide ? 'bottom' : 'right'} onClose={menu.close} returnFocus={menu.returnFocus}
+          isExternalTrigger={isModeTrigger} items={sources.map(item => ({
+            id: item.id, label: item.name, icon: <SourceMark source={item} size={16} />,
+          }))} onSelect={id => { menu.close(); return change('defaultMode', id) }} />
+      </span>
     </div>}
     {(error || !available) && <div role="status" style={{ padding: '6px 12px', overflowWrap: 'anywhere' }}>
       {error || t('unavailable')}
       {!available && <Button size="sm" variant="ghost" onClick={() => window.location.reload()}>{t('reload')}</Button>}
     </div>}
   </>
+}
+
+function isModeTrigger(node) {
+  return node instanceof Element && Boolean(node.closest('[data-codex-mode-trigger]'))
 }
 
 function ModeChanged({ state, reload, t }) {
@@ -109,8 +137,8 @@ function ModeSettings({ state, change, t }) {
   </div>
 }
 
-/** 在工作区插槽前添加开关，沿用原工作区的控制器、Store 和子插槽。 */
-function installSidebarMode(ctx, state, change, t) {
+/** 在工作区插槽前添加原生菜单，沿用原工作区的控制器、Store 和子插槽。 */
+function installSidebarMode(ctx, state, menu, change, t) {
   ctx.effect(() => {
     let current
     let restore
@@ -125,7 +153,7 @@ function installSidebarMode(ctx, state, change, t) {
       function WorkspaceWithMode(props) {
         useSyncExternalStore(listener => ctx.locale.subscribe(listener), () => ctx.locale.getSnapshot())
         return <>
-          <SidebarMode wide={props.wide} {...{ state, change, t }} />
+          <SidebarMode wide={props.wide} {...{ state, menu, change, t }} />
           <Workspace {...props} />
         </>
       }
@@ -142,6 +170,23 @@ function installSidebarMode(ctx, state, change, t) {
 export function installWebMode(ctx, initial, hasModelDraft) {
   const action = new URL(webModePath.slice(1), document.baseURI)
   const state = createSnapshotStore({ ...initial, stale: initial.reloadRequired === true })
+  const menuState = createSnapshotStore({ open: false, anchorRef: { current: null } })
+  const menu = {
+    state: menuState,
+    toggle(trigger) {
+      const { open, anchorRef } = menuState.getSnapshot()
+      const show = !open || trigger !== anchorRef.current
+      menuState.set({ open: show, anchorRef: { current: trigger } })
+      if (show && !open) void refresh()
+    },
+    close() {
+      const current = menuState.getSnapshot()
+      if (current.open) menuState.set({ ...current, open: false })
+    },
+    returnFocus() {
+      return menuState.getSnapshot().anchorRef.current?.closest('button') ?? null
+    },
+  }
   const controller = new AbortController()
   const channel = typeof window.BroadcastChannel === 'function'
     ? new window.BroadcastChannel(`dsh-codex:web-mode:${webModePath}`) : undefined
@@ -172,7 +217,10 @@ export function installWebMode(ctx, initial, hasModelDraft) {
   function publish(next) {
     const reloadRequired = initial.reloadRequired === true
     const stale = reloadRequired || next.available && next.mode !== initial.mode
-    state.set({ ...next, reloadRequired, stale })
+    if (stale || next.exclusive || !next.available) menu.close()
+    // 失效的独立入口等待用户重载时仍展示当前页面的来源品牌。
+    state.set({ ...next, mode: stale ? initial.mode : next.mode, acpAgents: next.acpAgents ?? state.getSnapshot().acpAgents,
+      reloadRequired, stale })
   }
 
   async function refresh() {
@@ -181,6 +229,7 @@ export function installWebMode(ctx, initial, hasModelDraft) {
     try {
       const response = await fetch(refreshUrl, { signal: controller.signal })
       if (response.status === 404 && request === revision) {
+        menu.close()
         state.set({ ...state.getSnapshot(), stale: true })
         return
       }
@@ -192,12 +241,30 @@ export function installWebMode(ctx, initial, hasModelDraft) {
     }
   }
 
+  async function navigate(current, target) {
+    const url = entryUrl(target)
+    if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      document.documentElement?.setAttribute('data-codex-mode-leaving', '')
+      await playModeBrand(state, current, target)
+      if (controller.signal.aborted) return false
+      saveModeHandoff(url, {
+        plugins: t('loadingPlugins'),
+        session: t('loadingSession'),
+        layout: t('loadingLayout'),
+      })
+    }
+    if (controller.signal.aborted) return false
+    window.location.assign(url)
+    return true
+  }
+
   async function change(field, value) {
     const current = state.getSnapshot()
     if (current.pending || current.stale || !current.available) return
+    const switchTab = field === 'defaultMode'
+    if (switchTab && (current.exclusive || value === current.mode && (current.standalone || value === current.defaultMode))) return
     const patch = { [field]: value }
     const preferenceOnly = canKeepWebPage(current, patch)
-    const switchTab = field === 'defaultMode'
     const leaving = (switchTab ? value : webModeFor({ ...current, ...patch }, current.mode)) !== current.mode
     if (leaving && !canLeave()) return
     ++revision
@@ -205,28 +272,22 @@ export function installWebMode(ctx, initial, hasModelDraft) {
     if (leaving) holdInputs()
     let navigating = false
     try {
+      if (current.standalone) {
+        navigating = await navigate(current, value)
+        return
+      }
       const response = await fetch(refreshUrl, { method: 'POST', signal: controller.signal,
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...patch, ...(preferenceOnly && { keepPage: true }) }) })
       const result = await response.json()
-      if (response.status === 409 && result.mode) { publish(result); return }
-      if (!response.ok) throw new Error(result.error || t('unavailable'))
+      if (!response.ok) {
+        const error = result.error || t('unavailable')
+        if (result.mode) { publish({ ...result, error }); return }
+        throw new Error(error)
+      }
       channel?.postMessage(null)
       const target = switchTab && result.coexist && !result.exclusive ? value : result.mode
       if (leaving && target !== current.mode) {
-        if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-          document.documentElement?.setAttribute('data-codex-mode-leaving', '')
-          await playModeBrand(state, current, target)
-        }
-        if (!controller.signal.aborted) {
-          const url = entryUrl(target)
-          saveModeHandoff(url, {
-            plugins: t('loadingPlugins'),
-            session: t('loadingSession'),
-            layout: t('loadingLayout'),
-          })
-          window.location.assign(url)
-          navigating = true
-        }
+        navigating = await navigate(current, target)
       } else {
         publish(result)
       }
@@ -266,15 +327,23 @@ export function installWebMode(ctx, initial, hasModelDraft) {
       document.documentElement?.removeAttribute('data-codex-mode-leaving')
     }
   })
-  installSidebarMode(ctx, state, change, t)
-  installModeBrand(ctx, state, change, t)
+  installSidebarMode(ctx, state, menu, change, t)
+  installModeBrand(ctx, state, (current, id) => {
+    const source = modeSources(current, t).find(item => item.id === id)
+    if (source) return source
+    const agentId = acpModeAgentId(id)
+    const agent = current.drainingAcpAgents?.find(item => item.id === agentId) ?? initial.acpAgents?.find(item => item.id === agentId)
+    return { name: id, ...agent, id, kind: 'acp' }
+  }, menu.toggle, t)
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'codex-web-mode-changed', locale,
     inject: () => ({ state, reload: () => {
       if (canLeave()) window.location.reload()
     } }),
   }, ModeChanged))
-  ctx.slots.inject(pluginSlot, () => ctx.slots.register({ name: pluginSlot, key: pkg.name, locale,
-    inject: () => ({ state, change }),
-  }, ModeSettings))
+  if (!initial.standalone) {
+    ctx.slots.inject(pluginSlot, () => ctx.slots.register({ name: pluginSlot, key: pkg.name, locale,
+      inject: () => ({ state, change }),
+    }, ModeSettings))
+  }
 }

@@ -199,9 +199,9 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
       if (!localSession(id)) return catalog.loadChildren(id, true)
     },
     searchResultLimit,
-    async search(query, signal) {
+    async search(query, signal, archivedFilter) {
       try {
-        return { ok: true, value: await catalog.search(query, signal) }
+        return { ok: true, value: await catalog.search(query, signal, archivedFilter) }
       } catch (error) {
         return { ok: false, error: remoteFailure(error.message) }
       }

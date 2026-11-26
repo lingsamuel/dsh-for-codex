@@ -1,4 +1,5 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { FileUploadRuntime } from '@deepseek-ai/dsh-client-file-upload/src/client/runtime.ts'
 import { createCodexAdapter } from './codex-adapter.js'
 import { createAcpAdapter } from './native-acp/adapter.js'
 import { installAcpControls } from './native-acp/controls.jsx'
@@ -11,8 +12,9 @@ import { createAggregateWorkspacePaths } from './native-dsh/aggregate-workspace-
 import { createAggregateWorkspaceOrder } from './native-dsh/aggregate-workspace-view.jsx'
 import { clearUnavailableChildSelection, readAggregateSelection } from './native-dsh/harness-selection.js'
 import { installWebMode } from './web-mode.jsx'
-import { webModePath } from '../shared/web-mode.js'
+import { acpModeAgentId, webModePath } from '../shared/web-mode.js'
 import { installClientSubscriptions } from './web-subscriptions.js'
+import { replaceMethod } from './native-dsh/replace-method.js'
 
 export const inject = ['slots', 'locale', 'remote']
 
@@ -46,11 +48,11 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex', { paths, workspaceOrder })
   const { sourceId, nativeId } = combined.sessionIdentity(displayId)
   const selectedSource = sources.find(source => source.id === sourceId)
-  if (!selectedSource.loadSession) restore?.set(true)
+  if (!selectedSource?.loadSession) restore?.set(true)
   codex.start()
   provideSessionSource(ctx, combined)
   for (const agent of agents) void agent.start().catch(() => {})
-  if (selectedSource.loadSession) {
+  if (restore && selectedSource?.loadSession) {
     // 服务立即注册给启动图，只有导航恢复等待保存的外部会话。超时后可打开原生会话。
     const saved = AbortSignal.any([signal, AbortSignal.timeout(2_000)])
     void selectedSource.loadSession(nativeId, saved).catch(() => {}).finally(() => {
@@ -60,12 +62,39 @@ function installAggregatePage(ctx, signal, mode, open, native) {
       restore.set(true)
     })
   }
-  codex.installControls(combined)
+  const draftPicker = installHarnessPicker(ctx, sources, combined)
+  codex.installControls(combined, sources, draftPicker)
   if (agents.length) {
     const ids = new Set(agents.map(agent => agent.id))
     installAcpControls(ctx, id => ids.has(combined.sessionIdentity(id).sourceId))
   }
-  installHarnessPicker(ctx, sources, combined)
+}
+
+/** 独立 ACP 页面只装配指定 Agent，目录选择沿用同一个 DSH 工作区入口。 */
+function installAcpPage(ctx, signal, agent, open) {
+  // 对话壳依赖原生上传服务完成装配；ACP 消息仍按 Agent 声明的能力处理。
+  ctx.plugin(FileUploadRuntime)
+  const source = createAcpAdapter(ctx, signal, agent, undefined, open)
+  const workspaceOrder = createSnapshotStore([], { persist: { name: `dsh.acp.${agent.id}.workspace-order` } })
+  // 单来源也使用带来源的展示 ID，避免与 DSH 原生会话同名时复用状态或操作目标。
+  const single = createHarnessControllers([source], undefined, source.id, { namespaceBase: true, workspaceOrder })
+  const ready = createSnapshotStore(false)
+  provideSessionSource(ctx, single)
+  const nativeOnlyActions = new Set(['workspace/rename', 'workspace/delete',
+    'workspace/pinSession', 'workspace/unpinSession', 'workspace/archiveSession', 'workspace/unarchiveSession',
+    'session/rename', 'session/fork', 'sessionStatus/mark'])
+  ctx.inject(['remoteAccess'], scope => scope.effect(() => {
+    const access = scope.remoteAccess
+    const original = access.source
+    const unavailable = createSnapshotStore(false)
+    return replaceMethod(access, 'source', function sourceAccess(kind, id, action) {
+      return (kind === 'session' || kind === 'workspace') && nativeOnlyActions.has(action)
+        ? unavailable : original.call(this, kind, id, action)
+    })
+  }))
+  installStartupPage(ctx, ready)
+  installAcpControls(ctx, id => typeof id === 'string' && id.startsWith(source.id + ':'))
+  void source.start().finally(() => ready.set(true))
 }
 
 export async function apply(ctx) {
@@ -81,23 +110,31 @@ export async function apply(ctx) {
   }
   if (controller.signal.aborted) return
   const standalone = !mode || mode.standalone === true
-  const aggregate = globalThis.__DSH_CODEX_WEB_MODE__?.mode === 'aggregate'
-  const refreshesSourceDirectory = aggregate || standalone && new URL(location.href).searchParams.get('mode') !== 'codex'
+  const pageMode = globalThis.__DSH_CODEX_WEB_MODE__?.mode
+  const aggregate = pageMode === 'aggregate'
+  const acpChoice = acpModeAgentId(pageMode)
+  const refreshesSourceDirectory = aggregate || acpChoice !== undefined
+    || standalone && new URL(location.href).searchParams.get('mode') !== 'codex'
   installAcpSettings(ctx, controller.signal, refreshesSourceDirectory ? mode?.acpAgents ?? [] : undefined)
-  if (mode && !standalone) {
+  if (!standalone && !aggregate && !acpChoice && pageMode !== 'codex') {
     installWebMode(ctx, mode)
-    if (!aggregate && globalThis.__DSH_CODEX_WEB_MODE__?.mode !== 'codex') return
+    return
   }
   const open = await installClientSubscriptions(ctx)
   if (controller.signal.aborted) return
   if (aggregate) {
     if (standalone) installAggregatePage(ctx, controller.signal, mode, open)
     else await withNativeControllers(ctx, native => installAggregatePage(ctx, controller.signal, mode, open, native))
-    return
+  } else if (acpChoice) {
+    const agent = mode.acpAgents.find(source => source.id === acpChoice)
+    if (agent) installAcpPage(ctx, controller.signal, agent, open)
+  } else {
+    const source = createCodexAdapter(ctx, controller.signal, standalone, false, open)
+    provideSessionSource(ctx, source)
+    source.start()
+    installStartupPage(ctx, source.startupReady)
+    source.installControls()
   }
-  const source = createCodexAdapter(ctx, controller.signal, standalone, false, open)
-  provideSessionSource(ctx, source)
-  source.start()
-  installStartupPage(ctx, source.startupReady)
-  source.installControls()
+  // 聚合先接合原生工作区内部行为，模式入口作为独立控件放在其外层。
+  if (mode && !controller.signal.aborted) installWebMode(ctx, mode)
 }

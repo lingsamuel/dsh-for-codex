@@ -25,7 +25,8 @@ export function installAggregateWorkspaceStorage(local, prototype) {
 export function installCodexStorageScope(local, prototype, mode = 'codex') {
   const closePrefix = 'dsh.terminal.close.v1.'
   const terminalPrefixes = ['dsh.terminal.binding.v1.', closePrefix]
-  const prefixes = mode === 'codex' ? ['dsh.conversation.', ...terminalPrefixes] : terminalPrefixes
+  const agentPage = mode.startsWith('acp:')
+  const prefixes = mode === 'codex' || agentPage ? ['dsh.conversation.', ...terminalPrefixes] : terminalPrefixes
   const modePrefix = prefix => `dsh.${mode}.` + prefix.slice(4)
   let closeRoutingReady = mode !== 'aggregate'
   for (const method of ['getItem', 'setItem', 'removeItem']) {
@@ -34,7 +35,7 @@ export function installCodexStorageScope(local, prototype, mode = 'codex') {
       if (this !== local || typeof key !== 'string') return original.call(this, key, ...args)
       const prefix = prefixes.find(prefix => key.startsWith(prefix))
       if (prefix) key = modePrefix(prefix) + key.slice(prefix.length)
-      else if (key === 'dsh.sessions.current') key = modePrefix(key)
+      else if (key === 'dsh.sessions.current' || agentPage && key === 'dsh.workspace.view.v5') key = modePrefix(key)
       return original.call(this, key, ...args)
     }
   }

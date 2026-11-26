@@ -1,7 +1,7 @@
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
-import { canKeepWebPage, defaultWebPreferences, webModeFor, webModePath } from '../shared/web-mode.js'
+import { acpModeAgentId, canKeepWebPage, defaultWebPreferences, webModeFor, webModePath } from '../shared/web-mode.js'
 
 function json(body, status = 200) {
   return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
@@ -12,7 +12,7 @@ function preferencePatch(input) {
   const { coexist, exclusive, defaultMode } = input
   if (typeof coexist === 'boolean') return { coexist }
   if (typeof exclusive === 'boolean') return { exclusive }
-  if (defaultMode === 'dsh' || defaultMode === 'codex') return { defaultMode }
+  if (defaultMode === 'dsh' || defaultMode === 'codex' || defaultMode === 'aggregate' || acpModeAgentId(defaultMode)) return { defaultMode }
 }
 
 /** 读取当前 Web profile 的入口偏好。两种入口沿用同一套 Host 服务。 */
@@ -38,21 +38,23 @@ export async function openWebModes(profile) {
   }
 }
 
-export function webModeStatus(state, requested) {
-  const preferences = state.preferences
-  return { ...preferences, available: true, mode: webModeFor(preferences, requested) }
+export function webModeStatus(state, requested, sources = {}) {
+  const preferences = state?.preferences ?? { standalone: true, coexist: true, exclusive: false }
+  const status = { ...preferences, ...sources }
+  const defaultMode = webModeFor({ ...status, exclusive: false, coexist: false })
+  return { ...status, defaultMode, available: true, mode: webModeFor(status, requested) }
 }
 
 /** 同一 profile 串行保存模式偏好，读取等待尚在进行的保存完成。 */
-export function createWebModeRoute(state) {
+export function createWebModeRoute(state, getSources = () => ({})) {
   let saving
   return {
     path: webModePath,
-    methods: ['GET', 'POST'],
+    methods: state ? ['GET', 'POST'] : ['GET'],
     requestBody: 'buffered',
     async fetch(request) {
       const requested = new URL(request.url).searchParams.get('mode')
-      const status = () => webModeStatus(state, requested)
+      const status = () => webModeStatus(state, requested, getSources())
       if (request.method === 'GET') {
         await saving?.catch(() => {})
         return json(status())
@@ -61,6 +63,10 @@ export function createWebModeRoute(state) {
       const input = await request.json().catch(() => null)
       const patch = preferencePatch(input)
       if (!patch) return json({ error: '未知的 Web 模式设置。' }, 400)
+      const targetAgent = acpModeAgentId(patch.defaultMode)
+      if (targetAgent && !getSources().acpAgents?.some(agent => agent.id === targetAgent)) {
+        return json({ ...status(), error: '所选 ACP Agent 已停用或移除。' }, 400)
+      }
       if (saving) return json({ ...status(), error: '正在切换 Web 模式。' }, 409)
       const previous = state.preferences
       if (input.keepPage && !canKeepWebPage(previous, patch)) {

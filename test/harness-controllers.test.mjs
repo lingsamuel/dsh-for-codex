@@ -363,6 +363,27 @@ test('外部来源掉线与重连保留 DSH 可用性及独立快照生命周期
   active.release()
 })
 
+test('聚合侧栏内容搜索只查询勾选来源，并透传 Codex 归档筛选', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex')
+  const agent = source('agent')
+  const signal = new AbortController().signal
+  codex.sessions.search = async (query, signal, archiveFilter) => {
+    codex.calls.push(['search', query, signal, archiveFilter])
+    return { ok: true, value: { items: [{ sessionId: 'same', snippet: 'from Codex' }], hasMore: true } }
+  }
+  const { sessions } = createHarnessControllers([dsh, codex, agent])
+  assert.deepEqual(await sessions.search('内容', signal, { sourceIds: new Set(['codex']), archivedFilter: 'only' }), {
+    ok: true, value: { items: [{ sessionId: 'codex:same', snippet: 'from Codex' }], hasMore: true },
+  })
+  assert.deepEqual(codex.calls, [['search', '内容', signal, 'only']])
+  assert.deepEqual(dsh.calls, [])
+  assert.deepEqual(agent.calls, [])
+  assert.deepEqual(await sessions.search('内容', signal, { sourceIds: new Set() }), {
+    ok: true, value: { items: [], hasMore: false },
+  })
+})
+
 test('显式来源只能复用自己的草稿，项目路由保留原生工作区身份', async () => {
   const dsh = source('dsh')
   const codex = source('codex')

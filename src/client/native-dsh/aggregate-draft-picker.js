@@ -1,0 +1,70 @@
+import { harnessPresetId } from './harness-controllers.js'
+
+/** 空态和侧栏预览读取同一个来源。已有工作区的草稿以实际打开的会话为准。 */
+export function createAggregateDraftPicker(sources, { sessionIdentity, sessions, workspaces }, staged) {
+  const choices = sources.filter(source => !source.retiring)
+  const byId = new Map(sources.map(source => [source.id, source]))
+  const available = id => choices.some(source => source.id === id)
+  const sessionSource = id => byId.get(sessionIdentity(id).sourceId)
+  const currentSession = () => Object.values(sessions.list.getSnapshot().byId)
+    .find(session => (session.retainedBy?.mainView ?? 0) > 0)
+  const workspaceOf = id => workspaces.list.getSnapshot().items.find(workspace => workspace.sessionIds.includes(id))
+  const stagedSource = () => byId.get(staged.getSnapshot())
+  function sourceForSession(id) {
+    if (id === undefined) return stagedSource() ?? choices[0]
+    const row = sessions.list.getSnapshot().byId[id]
+    const owner = sessionSource(id)
+    if (row?.blank && (row.retainedBy?.mainView ?? 0) > 0 && !workspaceOf(id)) return stagedSource() ?? owner
+    return owner
+  }
+
+  function start(navigation, sourceId, workspaceId) {
+    if (!available(sourceId)) return
+    if (workspaceId === undefined) staged.set(sourceId)
+    navigation.startSession(workspaceId, { agentPreset: harnessPresetId(sourceId) })
+  }
+
+  return {
+    choices,
+    sourceForSession,
+    getSnapshot: () => sourceForSession(currentSession()?.id),
+    getBlankSessionId() {
+      const session = currentSession()
+      return session?.blank ? session.id : undefined
+    },
+    subscribe(listener) {
+      const disposers = [staged, sessions.list, workspaces.list].map(store => store.subscribe(listener))
+      return () => { for (const dispose of disposers) dispose() }
+    },
+    start,
+    choose(navigation, sourceId, sessionId) {
+      if (!available(sourceId)) return
+      const current = currentSession()
+      // 快速切换后，可能仍有一个旧菜单等待事件。只允许编辑当前草稿。
+      if (sessionId !== current?.id || (current && !current.blank)) return
+      const workspace = current && workspaceOf(current.id)
+      if (!workspace) staged.set(sourceId)
+      else if (sourceId !== sessionSource(current.id)?.id) start(navigation, sourceId, workspace.workspaceId)
+    },
+    openWorkspace(open, workspaceId, adopt, options) {
+      const current = currentSession()
+      if (options?.agentPreset !== undefined || (current && !current.blank)) return open(workspaceId, adopt, options)
+      const selected = sourceForSession(current?.id)
+      const source = available(selected?.id) ? selected : choices[0]
+      if (!source) return open(workspaceId, adopt, options)
+      // 原生工作区选择会搬移输入。不同来源各自保有原草稿及附件。
+      const moveDraft = current && sessionSource(current.id) !== source ? undefined : adopt
+      return open(workspaceId, moveDraft, { ...options, agentPreset: harnessPresetId(source.id) })
+    },
+  }
+}
+
+/** 原生工作区选择与目录创建都走这个入口，显式调用继续优先使用自身的 preset。 */
+export function installDraftWorkspaceNavigation(navigation, picker) {
+  const original = navigation.openWorkspace
+  function openWorkspace(...args) {
+    return picker.openWorkspace(original.bind(this), ...args)
+  }
+  navigation.openWorkspace = openWorkspace
+  return () => { if (navigation.openWorkspace === openWorkspace) navigation.openWorkspace = original }
+}

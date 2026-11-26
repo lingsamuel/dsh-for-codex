@@ -1,7 +1,7 @@
 import pkg from '../../package.json' with { type: 'json' }
 import { installDualWebEntry, installStandaloneAcpEntry } from './dual-web-entry.mjs'
 import { createWebModeRoute, openWebModes } from './web-mode.mjs'
-import { webModeFor } from '../shared/web-mode.js'
+import { acpModeAgentId, webModeFor } from '../shared/web-mode.js'
 import { installCodexHost } from './codex-adapter.mjs'
 import { acpAgentMetadata } from './acp-configuration.mjs'
 import { openAcpSettings } from './acp-settings.mjs'
@@ -42,10 +42,17 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     const drainingAcpAgents = acpRuntime?.drainingAgents()
     return { acpAgents, ...(drainingAcpAgents?.length && { drainingAcpAgents }) }
   }
-  if (state) {
-    ctx.effect(() => ctx.connection.fetch.register(createWebModeRoute(state)))
-    installDualWebEntry(ctx, state, getAcpSources)
-  } else installStandaloneAcpEntry(ctx, getAcpSources)
+  ctx.effect(() => ctx.connection.fetch.register(createWebModeRoute(state, getAcpSources)))
+  if (state) installDualWebEntry(ctx, state, getAcpSources)
+  else installStandaloneAcpEntry(ctx, getAcpSources)
+  const unifiedMode = () => webModeFor({ ...state.preferences, ...getAcpSources() })
+  const acpAvailable = () => {
+    if (!state) return true
+    if (state.preferences.exclusive) return false
+    if (state.preferences.coexist) return true
+    const mode = unifiedMode()
+    return mode === 'aggregate' || acpModeAgentId(mode) !== undefined
+  }
   if (settings) {
     ctx.effect(() => ctx.connection.fetch.register(settings.route))
     ctx.inject(['subprocess'], scope => {
@@ -58,12 +65,11 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
         if (acpRuntime === runtime) acpRuntime = undefined
       })
       for (const route of runtime.routes) registerRoute({
-        ...route, fetch: request => !state || state.preferences.coexist && !state.preferences.exclusive
-          ? route.fetch(request) : new Response(null, { status: 404 }),
+        ...route, fetch: request => acpAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),
       }, scope)
     })
   }
-  const codexAvailable = () => !state || state.preferences.coexist || webModeFor(state.preferences) === 'codex'
+  const codexAvailable = () => !state || state.preferences.coexist || ['codex', 'aggregate'].includes(unifiedMode())
   const register = (route, scope = ctx) => registerRoute(state ? {
     ...route,
     fetch: request => codexAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),

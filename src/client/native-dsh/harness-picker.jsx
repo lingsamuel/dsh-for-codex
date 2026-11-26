@@ -1,32 +1,42 @@
-import { cloneElement, useCallback, useRef, useState, useSyncExternalStore } from 'react'
-import { FISH_LOGO_PATH, FISH_LOGO_VIEWBOX, IconAgentPresetOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
-import claudeIcon from '../../../assets/claude-icon.svg'
-import grokIcon from '../../../assets/grok-icon.svg'
+import { cloneElement, useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { Button, IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { selectSessionScheduleFacts } from '../../../forks/dsh-schedule-for-codex/client/session-schedule-state.ts'
-import { CodexBrandMark } from './branding.jsx'
+import { createAggregateDraftPicker, installDraftWorkspaceNavigation } from './aggregate-draft-picker.js'
 import { adaptChildren } from './element-tree.js'
-import { harnessPresetId } from './harness-controllers.js'
+import { SourceMark } from './source-brand.jsx'
 
 const newSession = 'sidebar.session.action'
 const rowSource = 'sidebar.session.row.leading'
-const brandIcons = new Map([['grok', grokIcon], ['claude', claudeIcon]])
+const heroSource = 'conversation.hero.agentPreset'
+const heroMark = 'conversation.hero.brand.mark'
+const contextIcon = 'contextMenu.icon'
+const iconKey = id => `harness.session.source.${id}`
 const noClockCatalog = { subscribe: () => () => {}, getSnapshot: () => null }
 const locale = 'harness.picker'
 const labels = {
-  zh: { create: '使用来源新建会话', manage: '管理原生工作区' },
-  en: { create: 'New session with', manage: 'Manage original workspace' },
+  zh: { create: '使用来源新建会话', manage: '管理原生工作区', choose: '选择会话来源' },
+  en: { create: 'New session with', manage: 'Manage original workspace', choose: 'Choose session source' },
 }
 
-function HarnessMenu({ children, sources, start }) {
+function SourceMenu({ picker, selected, onPick, ...props }) {
+  return <Menu {...props} portal autoFocus selectedId={selected?.id}
+    items={picker.choices.map(source => ({ id: source.id, label: source.name, icon: <SourceMark source={source} size={16} /> }))}
+    onSelect={id => { props.onClose(); onPick(id) }} />
+}
+
+function HarnessMenu({ children, picker, start }) {
   const [open, setOpen] = useState(false)
   const trigger = useRef(null)
   const returnFocus = useCallback(() => trigger.current, [])
+  const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
   const anchor = adaptChildren(children, element => element.type !== 'button' ? element : cloneElement(element, {
     'aria-haspopup': 'menu',
     'aria-expanded': open,
     onClick: event => {
       trigger.current = event.currentTarget
-      setOpen(!open)
+      setOpen(value => !value)
     },
   }))
   if (anchor === children) return children
@@ -34,38 +44,124 @@ function HarnessMenu({ children, sources, start }) {
   return <>
     {anchor}
     <span hidden>
-      <Menu open={open} onClose={() => setOpen(false)} portal autoFocus anchor={null} anchorRef={trigger} returnFocus={returnFocus}
-        items={sources.map(({ id, name }) => ({ id, label: name }))}
-        onSelect={source => { setOpen(false); start(source) }} />
+      <SourceMenu picker={picker} selected={source} onPick={start} open={open} onClose={() => setOpen(false)}
+        anchor={null} anchorRef={trigger} returnFocus={returnFocus} />
     </span>
   </>
 }
 
-function HarnessSourceIcon({ source, sessionId, useClockCatalog }) {
+function DraftSourceSeat({ sessionId, useSessionRetainInfo, picker, choose, t }) {
+  const retained = useSessionRetainInfo(info => sessionId === undefined || (info?.retainedBy.mainView ?? 0) > 0)
+  const source = useSyncExternalStore(picker.subscribe, () => picker.sourceForSession(sessionId))
+  const [open, setOpen] = useState(false)
+  if (!retained || !source) return null
+  const anchor = <Button size="sm" aria-haspopup="menu" aria-expanded={open} title={t('choose')}
+    icon={<SourceMark source={source} size={16} />} onClick={() => setOpen(value => !value)}>
+    {source.name}<IconChevronDownOutlineRegular size={12} />
+  </Button>
+  return <SourceMenu picker={picker} selected={source} onPick={id => choose(id, sessionId)}
+    open={open} onClose={() => setOpen(false)} anchor={anchor} />
+}
+
+function HarnessSourceIcon({ picker, sessionId, useClockCatalog }) {
   const clock = useClockCatalog(catalog => catalog)
   const hasClock = useSyncExternalStore(clock.subscribe, () => {
     const snapshot = clock.getSnapshot()
     return snapshot !== null && selectSessionScheduleFacts(snapshot, sessionId).hasActive
   })
-  if (hasClock) return null
-  const { id, name, brand } = source
-  const size = 16
-  const icon = brandIcons.get(brand)
-  if (icon) return <img src={icon} width={size} height={size} alt={name} title={name} draggable={false} />
-  // 让原生图标槽直接居中 SVG，避免文字容器的行高和基线抬高图标。
-  if (id === 'codex') return <CodexBrandMark size={size} title={name} />
-  const fish = id === 'dsh'
-  const { width, height } = fish ? FISH_LOGO_VIEWBOX : { width: size, height: size }
-  return <svg width={size} height={size} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={name}>
-    <title>{name}</title>
-    {fish ? <path d={FISH_LOGO_PATH} fill="currentColor" /> : <IconAgentPresetOutlineRegular size={size} />}
-  </svg>
+  const source = useSyncExternalStore(picker.subscribe, () => picker.sourceForSession(sessionId))
+  return !hasClock && source ? <SourceMark source={source} size={16} /> : null
+}
+
+function DraftRowMark({ picker, boundary }) {
+  const sessionId = useSyncExternalStore(picker.subscribe, picker.getBlankSessionId)
+  const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
+  const [slot, setSlot] = useState(null)
+  useLayoutEffect(() => {
+    const sidebar = boundary.current?.parentElement
+    if (!sidebar || !sessionId) return
+    // 原生空草稿行保留图标位，却不调用行首插槽。把预览挂在这个空位上。
+    const selector = `[data-row-key="${CSS.escape(`session:${sessionId}`)}"] > span:first-child`
+    let previousCell
+    function sync() {
+      const cell = sidebar.querySelector(selector)
+      // Portal 的插入本身也会触发观察者。只在原生行的图标位发生替换时更新。
+      if (cell === previousCell) return
+      previousCell = cell
+      setSlot(cell?.childElementCount === 0 ? { sessionId, cell } : null)
+    }
+    const observer = new MutationObserver(sync)
+    observer.observe(sidebar, { childList: true, subtree: true })
+    sync()
+    return () => observer.disconnect()
+  }, [boundary, sessionId])
+  return source && slot && slot.sessionId === sessionId
+    ? createPortal(<SourceMark source={source} size={16} />, slot.cell) : null
+}
+
+/** 从工作区行原生动作的捕获阶段打开菜单，沿用该行布局和菜单打开状态。 */
+export function withWorkspaceSourceMenu(Native, picker) {
+  return function WorkspaceWithSourceMenu(props) {
+    const [target, setTarget] = useState(null)
+    const trigger = useRef(null)
+    const boundary = useRef(null)
+    const returnFocus = useCallback(() => trigger.current, [])
+    const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
+    const close = useCallback(() => setTarget(null), [])
+    useLayoutEffect(() => {
+      if (!target || !trigger.current) return
+      const button = trigger.current
+      button.setAttribute('aria-haspopup', 'menu')
+      button.setAttribute('aria-expanded', 'true')
+      return () => {
+        button.removeAttribute('aria-haspopup')
+        button.removeAttribute('aria-expanded')
+      }
+    }, [target])
+
+    function useContextMenu() {
+      const menu = props.useContextMenu()
+      return { ...menu, getTriggerProps(row, handlers) {
+        const original = menu.getTriggerProps(row, handlers)
+        if (row?.kind !== 'workspace') return original
+        const label = props.t('actions.newSession.aria', { name: row.value.displayTitle })
+        return { ...original, onClickCapture(event) {
+          original.onClickCapture?.(event)
+          const button = event.target.closest?.('button')
+          if (event.defaultPrevented || button?.getAttribute('aria-label') !== label
+            || button.closest('[data-row-key]') !== event.currentTarget) return
+          event.stopPropagation()
+          trigger.current = button
+          setTarget(current => current?.value.workspaceId === row.value.workspaceId ? null : row)
+        } }
+      } }
+    }
+
+    function useContextMenuTarget(select) {
+      const native = props.useContextMenuTarget(select)
+      return target === null ? native : select(target) || native
+    }
+
+    return <>
+      <Native {...props} useContextMenu={useContextMenu} useContextMenuTarget={useContextMenuTarget} />
+      <span hidden ref={boundary}>
+        <SourceMenu picker={picker} selected={source} open={target !== null} onClose={close} anchor={null}
+          anchorRef={trigger} returnFocus={returnFocus} onPick={id => {
+            const { workspaceId } = target.value
+            props.actions.setGroupExpanded(workspaceId, true)
+            picker.start(props, id, workspaceId)
+          }} />
+      </span>
+      <DraftRowMark picker={picker} boundary={boundary} />
+    </>
+  }
 }
 
 /** 沿用 DSH 的新建按钮、原生菜单和工作区导航，将来源作为创建请求的一部分。 */
-export function installHarnessPicker(ctx, sources, { sessionIdentity, workspaceTargets, workspaces }) {
+export function installHarnessPicker(ctx, sources, combined) {
+  const { workspaceTargets, workspaces } = combined
   const sourcesById = new Map(sources.map(source => [source.id, source]))
-  const choices = sources.filter(source => !source.retiring)
+  const picker = createAggregateDraftPicker(sources, combined, createSnapshotStore(undefined))
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
   const clockCatalog = {
@@ -75,23 +171,39 @@ export function installHarnessPicker(ctx, sources, { sessionIdentity, workspaceT
     subscribe: listener => ctx.slots.subscribe(rowSource, listener),
   }
   ctx.inject(['uiWorkspace'], scope => {
+    scope.effect(() => installDraftWorkspaceNavigation(scope.uiWorkspace, picker))
     scope.slots.inject(newSession, () => scope.slots.register({
       name: newSession,
       id: 'harness-session-source',
-      inject: () => ({ sources: choices, start: id => scope.uiWorkspace.startSession(undefined, { agentPreset: harnessPresetId(id) }) }),
+      inject: () => ({ picker, start: id => picker.start(scope.uiWorkspace, id) }),
     }, HarnessMenu))
+    scope.slots.inject(heroSource, () => scope.slots.register({
+      name: heroSource, priority: -1, locale,
+      inject: () => ({ picker, choose: (id, sessionId) => picker.choose(scope.uiWorkspace, id, sessionId) }),
+    }, DraftSourceSeat))
+  })
+  ctx.slots.inject(heroMark, () => ctx.slots.register({ name: heroMark, priority: -1 }, function DraftBrandMark(props) {
+    const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
+    return source ? <SourceMark {...props} source={source} /> : null
+  }))
+  ctx.slots.inject(contextIcon, function* () {
+    for (const source of picker.choices) yield ctx.slots.register({ name: contextIcon, key: iconKey(source.id) }, () => (
+      <SourceMark source={source} size={16} />
+    ))
   })
   ctx.inject(['contextMenus', 'uiWorkspace', 'remoteAccess'], scope => {
     scope.effect(() => scope.contextMenus.register({
       id: 'harness.workspace.sources', target: 'workspace', order: 20,
-      observe: () => [workspaces.list, scope.locale],
+      observe: () => [workspaces.list, picker, scope.locale],
       resolve({ workspaceId }) {
         const owners = workspaceTargets(workspaceId)
         if (!owners.length) return []
         const actions = []
         if (scope.remoteAccess.source('workspace', workspaceId, 'session/create').getSnapshot()) {
-          actions.push({ id: 'create', label: t('create'), children: choices.map(({ id, name }) => ({
-            id: `create-${id}`, label: name, run: () => scope.uiWorkspace.startSession(workspaceId, { agentPreset: harnessPresetId(id) }),
+          const selected = picker.getSnapshot()?.id
+          actions.push({ id: 'create', label: t('create'), children: picker.choices.map(({ id, name }) => ({
+            id: `create-${id}`, label: id === selected ? `${name} ✓` : name, icon: { key: iconKey(id) },
+            run: () => picker.start(scope.uiWorkspace, id, workspaceId),
           })) })
         }
         const registered = owners.filter(member => member.registered)
@@ -113,9 +225,7 @@ export function installHarnessPicker(ctx, sources, { sessionIdentity, workspaceT
   ctx.slots.inject(rowSource, () => ctx.slots.register({
     name: rowSource,
     id: 'harness-session-source-icon',
-    inject: () => ({ hooks: { clockCatalog } }),
-  }, props => {
-    const source = sourcesById.get(sessionIdentity(props.sessionId).sourceId)
-    return source ? <HarnessSourceIcon {...props} source={source} /> : null
-  }))
+    inject: () => ({ picker, hooks: { clockCatalog } }),
+  }, HarnessSourceIcon))
+  return picker
 }

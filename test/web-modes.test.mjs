@@ -9,6 +9,38 @@ import { Loader } from '@deepseek-ai/cordis-plugin-loader'
 import { build } from 'esbuild'
 import { webModeFor } from '../src/shared/web-mode.js'
 
+test('Agent 模式按稳定 ID 解算，停用后回到当前入口的可用默认值', () => {
+  const acpAgents = [{ id: 'a', name: 'Same' }, { id: 'b', name: 'Same' }]
+  const ordinary = { coexist: true, defaultMode: 'acp:a', acpAgents }
+  assert.equal(webModeFor(ordinary, 'acp:b'), 'acp:b')
+  assert.equal(webModeFor({ ...ordinary, coexist: false }, 'aggregate'), 'acp:a')
+  assert.equal(webModeFor({ ...ordinary, exclusive: true }, 'acp:b'), 'codex')
+  assert.equal(webModeFor({ ...ordinary, acpAgents: acpAgents.slice(1) }, 'acp:a'), 'dsh')
+  assert.equal(webModeFor({ standalone: true, coexist: true, acpAgents }, 'dsh'), 'aggregate')
+  assert.equal(webModeFor({ standalone: true, coexist: true, acpAgents: [] }, 'aggregate'), 'aggregate')
+  assert.equal(webModeFor({ standalone: true, coexist: true, acpAgents: [] }, 'acp:a'), 'codex')
+})
+
+test('共存设置保存已启用 Agent，停用后同一 Host 状态返回可用默认值', async () => {
+  const { createWebModeRoute } = await import('../src/host/web-mode.mjs')
+  let preferences = { coexist: true, exclusive: false, defaultMode: 'dsh' }
+  let acpAgents = [{ id: 'grok', name: 'Grok', brand: 'grok' }]
+  const route = createWebModeRoute({
+    get preferences() { return preferences },
+    async save(value) { preferences = value },
+  }, () => ({ acpAgents }))
+  const url = 'http://localhost/api/codex/web-mode?mode=acp%3Agrok'
+  const select = mode => route.fetch(new Request(url, { method: 'POST', body: JSON.stringify({ defaultMode: mode }) }))
+  assert.equal((await select('acp:other')).status, 400)
+  assert.equal((await select('acp:grok')).status, 200)
+  assert.equal(preferences.defaultMode, 'acp:grok')
+  assert.deepEqual((await (await route.fetch(new Request(url))).json()).acpAgents, acpAgents)
+  acpAgents = []
+  const disabled = await (await route.fetch(new Request(url))).json()
+  assert.equal(disabled.mode, 'dsh')
+  assert.equal(disabled.defaultMode, 'dsh')
+})
+
 const forgePanel = '@deepseek-ai/dsh-experimental-client-ui-forge'
 const adapterId = 'dsh-for-codex'
 const sessionController = '@deepseek-ai/dsh-api-session-controller'
@@ -132,7 +164,7 @@ test('单模式和独占模式覆盖显式 URL，独占优先于保存的默认�
   assert.equal(webModeFor({ ...dshOnly, exclusive: true }, 'dsh'), 'codex')
 })
 
-test('混排地址只在共存开启时生效，仍然沿用两个入口的持久默认值', async t => {
+test('混排地址在共存时单独选择，也可持久设为实例默认模式', async t => {
   const { createWebModeRoute, openWebModes } = await import('../src/host/web-mode.mjs')
   const profile = await makeProfile(t, '{}')
   const route = createWebModeRoute(await openWebModes(profile))
@@ -145,7 +177,8 @@ test('混排地址只在共存开启时生效，仍然沿用两个入口的持�
 
   assert.equal(await readMode(), 'aggregate')
   assert.equal(await readMode(base), 'dsh')
-  assert.equal((await request(entry, { defaultMode: 'aggregate' })).status, 400)
+  assert.equal((await request(entry, { defaultMode: 'aggregate' })).status, 200)
+  assert.equal(await readMode(base), 'aggregate')
   assert.equal(await readMode(entry, { defaultMode: 'codex' }), 'aggregate')
   assert.equal(await readMode(base), 'codex')
   assert.equal(await readMode(entry, { coexist: false }), 'codex')
@@ -269,17 +302,47 @@ test('极简启动在下一次导航使用当前 ACP 目录并支持显式 Codex
   function open(search) {
     const table = []
     add(table)
-    const page = createContext({ location: { search }, URLSearchParams })
-    for (const entry of table) runInContext(entry.text, page)
-    return JSON.parse(JSON.stringify(page.__DSH_CODEX_WEB_MODE__))
+    const localStorage = new Storage()
+    class PageStorage extends Storage {}
+    const page = createContext({ location: { href: 'http://localhost/' + search }, URL,
+      history: { replaceState: (_, __, url) => { page.location.href = url.href } },
+      window: { addEventListener() {}, localStorage }, Storage: PageStorage })
+    for (const entry of table.filter(row => row.kind === 'script')) runInContext(entry.text, page)
+    return { ...JSON.parse(JSON.stringify(page.__DSH_CODEX_WEB_MODE__)), href: page.location.href }
   }
-  assert.deepEqual(open(''), { standalone: true, mode: 'codex', acpAgents: [] })
+  assert.equal(open('').mode, 'codex')
+  assert.equal(open('').href, 'http://localhost/')
   agents = [{ id: 'grok', name: 'Grok' }]
-  assert.deepEqual(open(''), { standalone: true, mode: 'aggregate', acpAgents: agents })
+  assert.deepEqual(open('').acpAgents, agents)
+  assert.equal(open('').mode, 'aggregate')
   assert.equal(open('?mode=codex').mode, 'codex')
+  assert.equal(open('?mode=acp%3Agrok').mode, 'acp:grok')
+  assert.equal(open('?mode=dsh').href, 'http://localhost/?mode=aggregate')
   draining = agents
   agents = []
-  assert.deepEqual(open(''), { standalone: true, mode: 'aggregate', acpAgents: [], drainingAcpAgents: draining })
+  assert.deepEqual(open('').drainingAcpAgents, draining)
+  assert.equal(open('').mode, 'aggregate')
+  assert.equal(open('?mode=acp%3Agrok').mode, 'aggregate')
+})
+
+test('独立 ACP 页面将同名会话的选择、草稿和工作区偏好按来源隔离', async () => {
+  const { installCodexStorageScope } = await import('../src/shared/dual-web-entry.js')
+  class GrokStorage extends Storage {}
+  class ClaudeStorage extends Storage {}
+  const grok = new GrokStorage()
+  const claude = new ClaudeStorage()
+  const base = new Storage()
+  grok.records = claude.records = base.records
+  installCodexStorageScope(grok, GrokStorage.prototype, 'acp:grok')
+  installCodexStorageScope(claude, ClaudeStorage.prototype, 'acp:claude')
+  for (const key of ['dsh.sessions.current', 'dsh.conversation.existing', 'dsh.workspace.view.v5']) {
+    base.setItem(key, 'native')
+    grok.setItem(key, 'Grok')
+    claude.setItem(key, 'Claude')
+    assert.equal(base.getItem(key), 'native')
+    assert.equal(grok.getItem(key), 'Grok')
+    assert.equal(claude.getItem(key), 'Claude')
+  }
 })
 
 test('共存默认值、统一入口与独占沿用同一组偏好', async () => {
