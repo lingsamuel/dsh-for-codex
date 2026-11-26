@@ -13,13 +13,13 @@ const list = {
 }
 const rows = [
   { workspaceId: 'registered', sessionIds: ['codex:a'] },
+  { workspaceId: 'empty-registered', sessionIds: [] },
   { workspaceId: 'archive-directory', sessionIds: ['codex:archive'] },
   { workspaceId: 'old-draft-directory', sessionIds: ['codex:old-draft'] },
   { workspaceId: 'draft-directory', sessionIds: ['agent:draft'] },
   { workspaceId: 'ordinary-directory', sessionIds: ['agent:b'] },
 ]
 const codexOnly = id => id.startsWith('codex:')
-const registered = id => id === 'registered'
 const archiveIds = ['codex:archive']
 
 test('逐项切换按来源稳定 ID 存储，清空与默认全部有不同含义', () => {
@@ -31,20 +31,30 @@ test('逐项切换按来源稳定 ID 存储，清空与默认全部有不同含�
   assert.deepEqual(toggleWorkspaceAgent([], available, 'agent'), ['agent'])
 })
 
-test('清空筛选保留登记工作区和当前草稿，普通会话只从侧栏隐藏', () => {
+test('清空筛选隐藏所有项目并保留扁平列表的草稿预览', () => {
   const matches = () => false
   const visible = workspaceSessionFilter(list, matches)
   assert.deepEqual(list.ids.filter(visible), ['agent:draft'])
-  assert.deepEqual(filterWorkspaceRows(rows, list, visible, registered, { archivedSessionIds: archiveIds, archivedFilter: 'default' }), [
-    { workspaceId: 'registered', sessionIds: [] },
-    { workspaceId: 'draft-directory', sessionIds: ['agent:draft'] },
-  ])
+  assert.deepEqual(filterWorkspaceRows(rows, list, matches, { archivedSessionIds: archiveIds, archivedFilter: 'default' }), [])
   assert.strictEqual(list.byId['codex:a'], ordinary)
 })
 
-test('自动目录仅在有匹配且可显示的会话时显示', () => {
-  const visible = workspaceSessionFilter(list, codexOnly)
-  const filtered = archivedFilter => filterWorkspaceRows(rows, list, visible, registered, { archivedSessionIds: archiveIds, archivedFilter })
-  assert.deepEqual(filtered('default').map(row => row.workspaceId), ['registered', 'draft-directory'])
-  assert.deepEqual(filtered('show').map(row => row.workspaceId), ['registered', 'archive-directory', 'draft-directory'])
+test('登记项目和自动目录都要求有来自已勾选 Agent 且符合归档筛选的会话', () => {
+  const filtered = (matchesSource, archivedFilter) =>
+    filterWorkspaceRows(rows, list, matchesSource, { archivedSessionIds: archiveIds, archivedFilter })
+  assert.deepEqual(filtered(codexOnly, 'default').map(row => row.workspaceId), ['registered'])
+  assert.deepEqual(filtered(codexOnly, 'show').map(row => row.workspaceId), ['registered', 'archive-directory'])
+  assert.deepEqual(filtered(id => id.startsWith('agent:'), 'default').map(row => row.workspaceId),
+    ['draft-directory', 'ordinary-directory'])
+})
+
+test('切换会话时，上一条仍被保留的空草稿不会留下空项目', () => {
+  const switching = { ...list, byId: {
+    'agent:draft': list.byId['agent:draft'],
+    ...list.byId,
+    'codex:old-draft': { blank: true, retainedBy: { mainView: 1 } },
+  } }
+  const filtered = filterWorkspaceRows(rows, switching, codexOnly,
+    { archivedSessionIds: archiveIds, archivedFilter: 'default' })
+  assert.deepEqual(filtered.map(row => row.workspaceId), ['registered'])
 })

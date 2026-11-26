@@ -33,26 +33,27 @@ function AgentViewOptions({ Native, native, sources, selection, setSelection, t 
   })
 }
 
-function withFilteredSessionRows(element, includesSource, isRegistered, selectionKey) {
+function withFilteredSessionRows(element, includesSource, selectionKey) {
   const { props } = element
   const { list, rowState, workspaces, sessionIds, ungroupedSessionIds, setSessionOrder } = props
-  const includesSession = workspaceSessionFilter(list, includesSource)
   // 原生浏览器仍保存完整目录和顺序。把拖动后的可见成员放回完整排列中的原位置。
   const saveOrder = (account, order) => {
     const previous = sessionIds ?? workspaces.find(row => row.workspaceId === account)?.sessionIds ?? ungroupedSessionIds
     setSessionOrder(account, preserveAbsentSessionOrder(previous, order, new Set(order)))
   }
   const common = { setSessionOrder: saveOrder, animationResetKey: `${props.animationResetKey}/${selectionKey}` }
-  if (sessionIds) return cloneElement(element, { ...common, sessionIds: sessionIds.filter(includesSession) })
+  if (sessionIds) {
+    return cloneElement(element, { ...common, sessionIds: sessionIds.filter(workspaceSessionFilter(list, includesSource)) })
+  }
   return cloneElement(element, {
     ...common,
-    list: { ...list, ids: list.ids.filter(includesSession) },
-    workspaces: filterWorkspaceRows(workspaces, list, includesSession, isRegistered, rowState),
-    ungroupedSessionIds: ungroupedSessionIds.filter(includesSession),
+    list: { ...list, ids: list.ids.filter(includesSource) },
+    workspaces: filterWorkspaceRows(workspaces, list, includesSource, rowState),
+    ungroupedSessionIds: ungroupedSessionIds.filter(includesSource),
   })
 }
 
-function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, useSearchSessions, isRegistered) {
+function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, useSearchSessions) {
   const selection = filter.getSnapshot()
   const selectionKey = JSON.stringify(selection)
   return adaptChildren(tree, element => {
@@ -64,7 +65,7 @@ function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, us
     }
     if (selection === null) return element
     if (props.rowState && typeof props.setSessionOrder === 'function' && props.list) {
-      return withFilteredSessionRows(element, includesSource, isRegistered, selectionKey)
+      return withFilteredSessionRows(element, includesSource, selectionKey)
     }
     if (props.remote && typeof props.useSessions === 'function' && typeof props.onUnarchive === 'function') {
       const { remote } = props
@@ -85,9 +86,8 @@ export function createAggregateWorkspaceOrder() {
 
 /** 复用原生浏览器，续接稳定目录偏好并在其列表子视图应用来源筛选。 */
 export function withAggregateWorkspaceView(Native, combined, sources, t) {
-  const { sessions, workspaces, workspaceAliases, manageWorkspace, workspaceTargets, sessionIdentity } = combined
+  const { sessions, workspaces, workspaceAliases, manageWorkspace, sessionIdentity } = combined
   const filter = createSnapshotStore(null, { persist: { name: 'dsh.aggregate.workspace-agents.v1' } })
-  const isRegistered = id => workspaceTargets(id).some(member => member.registered)
   return function AggregateWorkspaceBrowser(props) {
     const { actions, useStore } = props
     const snapshot = useSyncExternalStore(workspaces.list.subscribe, workspaces.list.getSnapshot)
@@ -153,7 +153,7 @@ export function withAggregateWorkspaceView(Native, combined, sources, t) {
 
     const browser = { ...props, actions: aggregateActions, searchSessions, useWorkspaceActionRequest }
     return typeof Native === 'function'
-      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, includesSource, useSearchSessions, isRegistered)
+      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, includesSource, useSearchSessions)
       : createElement(Native, browser)
   }
 }
