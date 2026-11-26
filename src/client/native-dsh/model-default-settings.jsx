@@ -71,7 +71,7 @@ function ModelDefaultSettings({ t, useModelDefault, useModelCatalog, load, loadM
       void apply(nativeEfforts?.some(level => level.id === reasoningEffort) ? { reasoningEffort } : null)
     } else {
       const model = models.find(option => `model:${option.id}` === id)
-      if (model) void apply({ provider: provider.id, model: model.id, reasoningEffort: model.reasoning?.defaultEffort })
+      if (model) void apply({ provider: provider.id, model: model.id })
     }
   }
 

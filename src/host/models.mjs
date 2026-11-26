@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { CodexRpcError, readCodexPages, withCodexReader } from './app-server.mjs'
-import { modelSelectionOf } from '../shared/model-selection.js'
+import { modelSelectionOf, reasoningEffortForModelSwitch } from '../shared/model-selection.js'
 
 /** 目录和模型核对均沿用同一提供商的原生分页与可见性规则。 */
 export async function readVisibleProviderModels(request, provider) {
@@ -93,22 +93,26 @@ export function createModelDefaultRoute(socketPath, ownerSignal, preference) {
         if (request.method === 'GET') return json({ selection: await preference.get() })
         const { selection } = (await request.json().catch(() => null)) ?? {}
         if (selection === undefined) return json({ error: '缺少默认模型设置。' }, 400)
-        let selected = null
-        if (selection !== null) {
-          const effortOnly = selection.model === undefined && selection.provider === undefined && typeof selection.reasoningEffort === 'string'
-          if (!effortOnly) validateModelDraft(undefined, selection)
-          const { groups, default: native } = await withCodexReader(socketPath, signal, readModelCatalog)
-          const { provider, model } = effortOnly ? native : selection
-          const { reasoningEffort } = selection
-          const option = groups.find(group => group.id === provider)?.models.find(value => value.id === model)
-          if (!option || (reasoningEffort !== undefined && !option.reasoning?.efforts.some(effort => effort.id === reasoningEffort))) {
-            return json({ error: '所选默认模型或思考强度不在 Codex 目录中。' }, 400)
-          }
-          selected = effortOnly ? { reasoningEffort }
-            : modelSelectionOf({ modelProvider: provider, model, reasoningEffort: reasoningEffort ?? option.reasoning?.defaultEffort })
+        if (selection === null) {
+          signal.throwIfAborted()
+          await preference.set(null)
+          return json({ selection: null })
         }
-        signal.throwIfAborted()
-        await preference.set(selected)
+        const effortOnly = selection.model === undefined && selection.provider === undefined && typeof selection.reasoningEffort === 'string'
+        if (!effortOnly) validateModelDraft(undefined, selection)
+        const { groups, default: native } = await withCodexReader(socketPath, signal, readModelCatalog)
+        const { provider, model } = effortOnly ? native : selection
+        const { reasoningEffort } = selection
+        const option = groups.find(group => group.id === provider)?.models.find(value => value.id === model)
+        if (!option || (reasoningEffort !== undefined && !option.reasoning?.efforts.some(effort => effort.id === reasoningEffort))) {
+          return json({ error: '所选默认模型或思考强度不在 Codex 目录中。' }, 400)
+        }
+        const selected = await preference.update(previous => {
+          signal.throwIfAborted()
+          if (effortOnly) return { reasoningEffort }
+          const effort = reasoningEffort ?? reasoningEffortForModelSwitch(option.reasoning, previous?.reasoningEffort ?? native.reasoningEffort)
+          return modelSelectionOf({ modelProvider: provider, model, reasoningEffort: effort })
+        })
         return json({ selection: selected })
       } catch (error) {
         if (error instanceof CodexRpcError) return json({ error: error.message }, error.code === -32602 ? 400 : 502)

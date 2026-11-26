@@ -87,16 +87,19 @@ function controls(t, { remote, session, entries, fetch }) {
 test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线程', async t => {
   const state = { live: { mode: 'live', status: { type: 'idle' } } }
   const modelDraft = { ...createSnapshotStore(undefined), clear() {} }
-  const before = { provider: 'openai', model: 'codex-old' }
+  const before = { provider: 'openai', model: 'codex-old', reasoningEffort: 'high' }
   const after = { provider: 'openai', model: 'codex-new', reasoningEffort: 'high' }
+  const fallback = { provider: 'openai', model: 'codex-low-only', reasoningEffort: 'low' }
   const projection = createSnapshotStore({ next: before })
   const session = {
     modelDraft, projections: { faceOf: () => projection }, getSnapshot: () => state, subscribe: () => () => {},
     publishModel: selection => projection.set({ next: selection }),
   }
   const dshCatalog = { default: { provider: 'dsh', model: 'native-model' }, groups: [{ id: 'dsh', models: [{ id: 'native-model' }] }], failures: [] }
+  const modelOption = ({ model }, efforts) => ({ id: model,
+    reasoning: { defaultEffort: 'low', efforts: efforts.map(id => ({ id })) } })
   const codexCatalog = { default: before, groups: [{ id: 'openai', models: [
-    { id: before.model }, { id: after.model, reasoning: { defaultEffort: 'high', efforts: [] } },
+    modelOption(before, ['low', 'medium', 'high']), modelOption(after, ['low', 'medium', 'high']), modelOption(fallback, ['low']),
   ] }], failures: [] }
   const nativeRequests = []
   const modelCatalog = async () => ({ ok: true, value: dshCatalog })
@@ -132,6 +135,16 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   assert.deepEqual(nativeRequests, [{ ...dshCatalog.default, sessionId: rawId }])
   assert.deepEqual(codexRequests, [['/api/codex/thread-action', { action: 'model', threadId: rawId, ...after }]])
   assert.deepEqual(projection.getSnapshot().next, after)
+
+  state.live.status.type = 'notLoaded'
+  modelDraft.set({ ...after, reasoningEffort: 'medium' })
+  await picker.select({ provider: before.provider, model: before.model })
+  assert.deepEqual(modelDraft.getSnapshot(), { ...before, reasoningEffort: 'medium' })
+  await picker.select(before)
+  assert.deepEqual(modelDraft.getSnapshot(), before)
+  await picker.select({ provider: fallback.provider, model: fallback.model })
+  assert.deepEqual(modelDraft.getSnapshot(), fallback)
+  assert.equal(codexRequests.length, 1)
 })
 
 test('混排权限读取和修改指向 Codex 原始线程，DSH 菜单及 General 设置继续使用原服务', async t => {

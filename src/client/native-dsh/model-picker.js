@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ModelCatalogDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/catalog.ts'
 import { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/directory.ts'
+import { reasoningEffortForModelSwitch } from '../../shared/model-selection.js'
 import { readPage, writeThreadAction } from '../api.js'
 import { remoteFailure } from './catalog.js'
 import { installModelDefaultSettings } from './model-default-settings.jsx'
@@ -161,10 +162,14 @@ export function installModelPicker(ctx, signal, aggregate = false) {
         ...(aggregate && { codexModelPicker: true }),
         ...(codex && { load: () => codex.load().catch(() => { /* 由原生选择菜单展示错误。 */ }) }),
         select: selection => {
-          const group = directory.getSnapshot().groups.find(group => group.id === selection.provider)
-          const defaultEffort = group?.models.find(model => model.id === selection.model)?.reasoning?.defaultEffort
-          // RC2 的鼠标模型行只传模型 ID，沿用原生目录的默认等级以匹配键盘选择。
-          const reasoningEffort = selection.reasoningEffort ?? defaultEffort
+          const { current, groups } = directory.getSnapshot()
+          if (selection.reasoningEffort !== undefined || (current?.provider === selection.provider && current.model === selection.model)) {
+            return select(selection)
+          }
+          const models = groups.find(group => group.id === selection.provider)?.models
+          const currentEffort = current?.reasoningEffort ?? models?.find(model => model.id === current?.model)?.reasoning?.defaultEffort
+          const reasoning = models?.find(model => model.id === selection.model)?.reasoning
+          const reasoningEffort = reasoningEffortForModelSwitch(reasoning, currentEffort)
           return select({ ...selection, ...(reasoningEffort != null && { reasoningEffort }) })
         },
       }

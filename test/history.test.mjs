@@ -3128,6 +3128,29 @@ test('Profile 默认模型随设置保存，并应用于各新会话的首次原
   assert.equal(params.config?.model_reasoning_effort, 'high')
 })
 
+test('切换新会话默认模型时保留受支持的当前思考强度', async t => {
+  const { get } = await fakeCodex(t, {
+    'config/read': () => ({ result: { config: { model: 'native', model_reasoning_effort: 'xhigh' } } }),
+    'modelProvider/list': () => ({ result: { data: [{ id: 'test', name: 'Provider' }], defaultProviderId: 'test' } }),
+    'model/list': () => ({ result: { data: ['native', 'compatible', 'low-only'].map(model => ({
+      model, displayName: model, defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: (model === 'low-only' ? ['low'] : ['low', 'high', 'xhigh']).map(reasoningEffort => ({ reasoningEffort })),
+    })) } }),
+  })
+  async function switchModel(model) {
+    const response = await postCodex(get, 'model-default', { selection: { provider: 'test', model } })
+    assert.equal(response.status, 200)
+    return (await response.json()).selection
+  }
+  assert.deepEqual(await switchModel('compatible'), { provider: 'test', model: 'compatible', reasoningEffort: 'xhigh' })
+  const override = await postCodex(get, 'model-default', { selection: { provider: 'test', model: 'compatible', reasoningEffort: 'high' } })
+  assert.equal(override.status, 200)
+  assert.deepEqual(await switchModel('native'), { provider: 'test', model: 'native', reasoningEffort: 'high' })
+  const fallback = { provider: 'test', model: 'low-only', reasoningEffort: 'low' }
+  assert.deepEqual(await switchModel('low-only'), fallback)
+  assert.deepEqual(await (await get('/api/codex/model-default')).json(), { selection: fallback })
+})
+
 test('模型选择只修改同一 provider 的后续轮次设置，并读取接受后的选择', async t => {
   let model = 'previous'
   let status = 'active'
