@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="14" viewBox="0 0 26 14" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">Hub</title>
+  <style>
+    :root { color: #15171c; --badge-label: #fff; }
+    @media (prefers-color-scheme: dark) {
+      :root { color: #f0f0f3; --badge-label: #191a1d; }
+    }
+    .badge-label { fill: var(--badge-label, #fff); }
+  </style>
+  <rect width="26" height="14" rx="2" fill="currentColor" />
+  <g transform="translate(4.265 3.365)" class="badge-label" fill="#fff" fill-rule="evenodd">
+    <path fill-rule="nonzero" d="M132.848 8.93205H134.08V16.137H132.848V8.93205ZM136.5 8.93205H137.732V16.137H136.5V8.93205ZM133.365 13.024V11.99H137.193V13.024H133.365Z" transform="translate(-132.848 -8.93205)" />
+    <path d="M6.18 1.92h1.19v3.13c0 .83.32 1.2 1.04 1.2.8 0 1.24-.46 1.24-1.3V1.92h1.19v5.285H9.75l-.08-.61c-.34.46-.88.7-1.53.7-1.31 0-1.96-.69-1.96-2.01Z" />
+    <path d="M12.38 0h1.19v2.55c.35-.49.92-.74 1.56-.74 1.49 0 2.34 1.05 2.34 2.74 0 1.69-.86 2.74-2.35 2.74-.69 0-1.25-.27-1.59-.75l-.08.665h-1.07V0Zm2.48 2.84c-.86 0-1.3.58-1.3 1.71 0 1.12.44 1.71 1.3 1.71.89 0 1.4-.59 1.4-1.71 0-1.13-.51-1.71-1.4-1.71Z" />
+  </g>
+</svg>
