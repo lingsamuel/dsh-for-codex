@@ -68,37 +68,30 @@ async function fixture() {
 }
 
 const button = node => elementWith(node, element => element.type === 'button')
+const status = node => elementWith(node, element => element.props?.role === 'status')?.props.children
 
-test('摘要详情用原生轮次 ID 逐页读取，失败可重试，读完移除入口', async () => {
+test('摘要显示自动补读状态，失败时可用原生轮次 ID 重试', async () => {
   const { tail, turn, details, requests } = await fixture()
   turn.status = 'closed'
-  const first = button(tail())
-  assert.equal(first.props.children, '加载本轮详情')
-  const loading = first.props.onClick()
-  assert.equal(requests[0].turnId, 'native-turn')
-  assert.equal(button(tail()).props.disabled, true)
-  assert.equal(elementWith(tail(), element => element.props?.role === 'status').props.children, '正在加载本轮详情…')
-  details['native-turn'] = { loading: false, error: 'connection failed' }
-  requests[0].reject(new Error('connection failed'))
-  await loading
-  assert.equal(elementWith(tail(), element => element.props?.role === 'status').props.children, '无法加载本轮详情。')
-  const retry = button(tail()).props.onClick()
-  assert.equal(requests[1].turnId, 'native-turn')
-  details['native-turn'] = { loading: false }
-  requests[1].resolve()
-  await retry
-  const next = button(tail()).props.onClick()
-  assert.equal(requests[2].turnId, 'native-turn')
-  delete details['native-turn']
-  requests[2].resolve()
-  await next
   assert.equal(button(tail()), undefined)
+  assert.equal(status(tail()), '正在加载本轮详情…')
+  details['native-turn'] = { loading: false, error: 'connection failed' }
+  assert.equal(status(tail()), '无法加载本轮详情。')
+  assert.equal(button(tail()).props.children, '重试加载本轮详情')
+  const retry = button(tail()).props.onClick()
+  assert.equal(requests[0].turnId, 'native-turn')
+  assert.equal(button(tail()), undefined)
+  assert.equal(status(tail()), '正在加载本轮详情…')
+  delete details['native-turn']
+  requests[0].resolve()
+  await retry
+  assert.equal(status(tail()), undefined)
 })
 
-test('进行中的摘要在聊天流提供详情入口，轮次结束后由原生尾部接管', async () => {
+test('进行中的摘要在聊天流提供补读状态，轮次结束后由原生尾部接管', async () => {
   const { flow, tail, turn } = await fixture()
-  assert.equal(button(flow()).props.children, '加载本轮详情')
+  assert.equal(status(flow()), '正在加载本轮详情…')
   turn.status = 'closed'
-  assert.equal(button(flow()), undefined)
-  assert.equal(button(tail()).props.children, '加载本轮详情')
+  assert.equal(status(flow()), undefined)
+  assert.equal(status(tail()), '正在加载本轮详情…')
 })

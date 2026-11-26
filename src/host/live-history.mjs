@@ -53,11 +53,11 @@ function invalidHistoryCursor(error) {
 }
 
 /** 线程级倒序页返回续读位置及其包含的原生锚点。 */
-export async function readItemTail(request, threadId) {
+export async function readItemTail(request, threadId, includeItem = false) {
   try {
     const { data, backwardsCursor } = await request(itemList, { threadId, limit: 1, sortDirection: 'desc' })
     const { item, turnId } = data?.[0] ?? {}
-    return { cursor: backwardsCursor ?? null, itemId: item?.id, turnId }
+    return { cursor: backwardsCursor ?? null, itemId: item?.id, turnId, ...(includeItem && item && { item: flattenHistoryItem(data[0]) }) }
   } catch (error) {
     if (error instanceof CodexRpcError && [-32600, -32601, -32602].includes(error.code)) return null
     throw error

@@ -128,8 +128,11 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     route('history-items', (query, signal) => {
       const itemIds = query.getAll('itemId')
       if (itemIds.length > 100 || itemIds.some(id => !id)) throw new CodexRpcError({ code: -32602, message: '原生条目 ID 无效。' })
+      const sortDirection = query.get('sortDirection') === 'desc' ? 'desc' : 'asc'
+      const beforeItem = query.get('beforeItem')
+      const cursor = query.get('cursor') || (sortDirection === 'desc' && beforeItem ? { type: 'item', itemId: beforeItem } : null)
       return readTurnDetails(socketPath, signal, requiredParam(query, 'threadId', '缺少 Codex 线程 ID。'),
-        requiredParam(query, 'turnId', '缺少 Codex 轮次 ID。'), query.get('cursor'), itemIds)
+        requiredParam(query, 'turnId', '缺少 Codex 轮次 ID。'), cursor, itemIds, sortDirection)
     }),
     route('catalog', query => readCatalog(query.get('complete') === '1', query.get('fresh') === '1')),
     route('archived', (_, signal) => readArchivedCatalog(socketPath, signal)),

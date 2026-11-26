@@ -17,16 +17,16 @@ export async function readOpeningFallback(socketPath, signal, threadId, readPref
     const [{ thread, sqliteHome }, preferences] = await Promise.all([
       readScope(connection.request, connection.initialize, threadId), readPreferences().catch(() => defaultHistoryPreferences),
     ])
-    return { ...await readOpeningHistory(connection.request, thread, sqliteHome, preferences), preferences }
+    return { ...await readOpeningHistory(connection.request, thread, sqliteHome, preferences), preferences, historyMode: thread.historyMode }
   } finally { connection.close() }
 }
 
-export function readTurnDetails(socketPath, signal, threadId, turnId, cursor, itemIds) {
+export function readTurnDetails(socketPath, signal, threadId, turnId, cursor, itemIds, sortDirection) {
   return withCodexReader(socketPath, signal, async request => {
     if (itemIds.length) return readHistoryItemsById(request, threadId, turnId, itemIds)
-    if (cursor) return readHistoryItemPage(request, threadId, turnId, cursor, 25)
+    if (cursor) return readHistoryItemPage(request, threadId, turnId, cursor, 25, sortDirection)
     const { thread } = await request('thread/read', { threadId })
-    return thread.historyMode === 'paginated' ? readHistoryItemPage(request, threadId, turnId, undefined, 25)
+    return thread.historyMode === 'paginated' ? readHistoryItemPage(request, threadId, turnId, undefined, 25, sortDirection)
       : readLegacyTurnDetails(request, threadId, turnId)
   }, 90_000)
 }

@@ -117,6 +117,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   let historyPreferences
   let progressiveHistory
   let prefetchView
+  let historyDetailWork
   const historyViews = new Set()
   let queue = Promise.resolve()
   let opened = false
@@ -132,6 +133,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   })
 
   function publish(prepended) {
+    scheduleHistoryDetails()
     const previous = events.getSnapshot()
     const hasMore = Boolean(nextCursor)
     if (!rebuildWindow && !appendedEntries.length && !prepended?.length && previous.hasMore === hasMore) return
@@ -292,10 +294,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     rows.unshift(...older)
     nextCursor = page.nextCursor
     for (const turn of turns) {
-      if (turn.itemsView === 'summary') {
-        partialTurns.set(turn.id, { ids: [], error: false })
-        publishHistoryDetail(turn.id)
-      }
+      if (turn.itemsView === 'summary') trackHistoryDetail(turn)
     }
     return pageEntries
   }
@@ -471,6 +470,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
 
   function clearHistory(cursor) {
     cancelProgressiveHistory()
+    cancelHistoryDetails()
     nextCursor = cursor
     clearOlder()
     for (const { id } of rows) forgetTurn(id)
@@ -478,7 +478,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     attachments.clear()
   }
 
-  async function receiveSnapshot({ page, status, mode, readState, historyMode, selection, planMode, goal, canAcceptDirectInput, archived, threadSummary, replace, reconnecting, preferences = page.preferences }, lifetime = signal) {
+  async function receiveSnapshot({ page, status, mode, readState, historyMode = page.historyMode, selection, planMode, goal, canAcceptDirectInput, archived, threadSummary, replace, reconnecting, preferences = page.preferences }, lifetime = signal) {
     if (page.titleUpdates) publishTitleHistory(page.titleUpdates)
     if (!opened || replace) {
       const images = await readInlineCodexAttachments(page.data, lifetime)
@@ -516,11 +516,18 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       for (const turn of refreshed) {
         const previous = transcript.getTurn(turn.id)
         if (previous && turn.itemsView === 'summary') {
+          const detail = partialTurns.get(turn.id)
           const known = new Map(previous.items.map(item => [item.id, item]))
           // 摘要可能首次包含刚完成的答复，同时避免预览覆盖已经读到的完整内容。
           const updates = turn.items.filter(item => !known.has(item.id)
-            || (partialTurns.has(turn.id) && (!item.historyPreview || known.get(item.id).historyPreview)))
+            || (detail && (!item.historyPreview || known.get(item.id).historyPreview)))
           await updateTurn({ ...turn, itemsView: previous.itemsView }, updates)
+          // 没有续读检查点时，重新从新快照的尾部回读，可以补齐两次快照之间的缺口。
+          const beforeItem = turn.historyItemsBefore
+          if (!itemCursor && turn === refreshed.at(-1) && (!beforeItem || !known.has(beforeItem))) {
+            detail?.controller?.abort()
+            trackHistoryDetail(turn)
+          }
         } else if (partialTurns.has(turn.id) && turn.itemsView === 'full') {
           partialTurns.get(turn.id).controller?.abort()
           await updateTurn(turn, turn.items, turn.items.map(item => item.id))
@@ -528,10 +535,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
           publishHistoryDetail(turn.id)
         } else {
           await updateTurn(turn)
-          if (turn.itemsView === 'summary') {
-            partialTurns.set(turn.id, { ids: [], error: false })
-            publishHistoryDetail(turn.id)
-          }
+          if (turn.itemsView === 'summary') trackHistoryDetail(turn)
         }
       }
     }
@@ -870,10 +874,12 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   function attachHistoryView(view) {
     historyViews.add(view)
     scheduleHistoryPrefetch()
+    scheduleHistoryDetails()
     return () => {
       historyViews.delete(view)
       if (!historyViews.size) {
         cancelProgressiveHistory()
+        cancelHistoryDetails()
         if (!olderRequest) setHistoryLoadStatus('idle')
       }
     }
@@ -893,6 +899,41 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     })
   }
 
+  function trackHistoryDetail(turn) {
+    const beforeItem = turn.historyItemsBefore
+    partialTurns.set(turn.id, { ids: beforeItem ? [beforeItem] : [], beforeItem,
+      summaryIds: turn.items.map(item => item.id), error: false })
+    publishHistoryDetail(turn.id)
+  }
+
+  function cancelHistoryDetails() {
+    historyDetailWork?.abort()
+    historyDetailWork = undefined
+    for (const detail of partialTurns.values()) detail.controller?.abort()
+  }
+
+  /** 首屏预算只影响第一批投影。已显示的摘要按从新到旧补齐，各页之间让浏览器绘制。 */
+  function scheduleHistoryDetails() {
+    if (historyDetailWork || !historyView || !historyViews.size || !watchingInteractions || signal.aborted) return
+    const nextTurn = () => rows.findLast(({ id }) => partialTurns.has(id) && !partialTurns.get(id).error)
+    if (!nextTurn()) return
+    const pending = new AbortController()
+    historyDetailWork = pending
+    const lifetime = AbortSignal.any([signal, historyView.signal, pending.signal])
+    void (async () => {
+      try {
+        while (!lifetime.aborted) {
+          await afterHistoryPaint(lifetime)
+          const row = nextTurn()
+          if (!row || lifetime.aborted) break
+          await loadHistoryDetails(row.id, lifetime)
+        }
+      } finally {
+        if (historyDetailWork === pending) historyDetailWork = undefined
+      }
+    })()
+  }
+
   async function refreshShownHistoryItems(turnIds, lifetime) {
     for (const turnId of turnIds) {
       // 已展开的原生工具可能原地完成，线程级追加游标仍指向同一条记录。
@@ -909,25 +950,30 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     publish()
   }
 
-  /** 轮内读取与实时条目以同一个原生 ID 窗口合并，始终先发布已确认的新前缀。 */
-  async function loadHistoryDetails(turnId) {
+  /** 轮内读取与实时条目以同一个原生 ID 窗口合并，展示顺序沿用原生时间线。 */
+  async function loadHistoryDetails(turnId, owner = signal) {
     const detail = partialTurns.get(turnId)
     if (!detail || !historyView) return false
     if (detail.request) return detail.request
     const controller = new AbortController()
     detail.controller = controller
-    const lifetime = AbortSignal.any([signal, historyView.signal, controller.signal])
+    const lifetime = AbortSignal.any([owner, signal, historyView.signal, controller.signal])
     const cursor = detail.cursor
+    const descending = state.getSnapshot().historyMode === 'paginated'
     detail.error = false
     detail.request = Promise.resolve().then(async () => {
       try {
-        const page = await readPage('history-items', { threadId: thread.id, turnId, ...(cursor && { cursor }) }, lifetime)
+        const page = await readPage('history-items', { threadId: thread.id, turnId, ...(cursor && { cursor }),
+          ...(descending && { sortDirection: 'desc' }), ...(!cursor && detail.beforeItem && { beforeItem: detail.beforeItem }) }, lifetime)
         if (cursor && page.nextCursor === cursor) throw new Error('Codex 返回了重复的分页游标。')
         return await enqueue(async () => {
           if (partialTurns.get(turnId) !== detail) return false
-          const ids = detail.ids.concat(page.data.map(item => item.id))
+          const pageIds = page.data.map(item => item.id)
+          const ids = descending ? pageIds.reverse().concat(detail.ids) : detail.ids.concat(pageIds)
+          const order = descending && page.nextCursor
+            ? detail.summaryIds.filter(id => !ids.includes(id)).concat(ids) : ids
           try {
-            await updateTurn({ id: turnId, itemsView: page.nextCursor ? 'summary' : 'full' }, page.data, ids, lifetime)
+            await updateTurn({ id: turnId, itemsView: page.nextCursor ? 'summary' : 'full' }, page.data, order, lifetime)
           } catch {
             detail.error = !lifetime.aborted
             return false
@@ -940,7 +986,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
             publish()
             publishState()
             publishQuestions()
-          }, true)
+          }, owner === signal)
           return true
         }, lifetime)
       } catch {
@@ -950,6 +996,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         detail.request = undefined
         detail.controller = undefined
         if (partialTurns.get(turnId) === detail || !partialTurns.has(turnId)) publishHistoryDetail(turnId)
+        scheduleHistoryDetails()
       }
     })
     publishHistoryDetail(turnId)
@@ -1113,7 +1160,10 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       clearOlder()
     }
     watchingInteractions = selected
-    if (selected) scheduleHistoryPrefetch()
+    if (selected) {
+      scheduleHistoryPrefetch()
+      scheduleHistoryDetails()
+    } else cancelHistoryDetails()
     watch?.abort()
     const nextWatch = connected ? new AbortController() : undefined
     watch = nextWatch

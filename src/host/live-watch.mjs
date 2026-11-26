@@ -381,13 +381,15 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           async function sendSnapshot({ thread, readState }, replace = false, goal) {
             followHistory(thread)
             confirmedCwd = thread.cwd
-            const itemHead = thread.historyMode === 'paginated' ? await readItemTail(connection.request, threadId) : undefined
+            const itemHead = thread.historyMode === 'paginated' ? await readItemTail(connection.request, threadId, true) : undefined
             const itemCursor = itemHead?.cursor
-            const preferences = await readPreferences?.().catch(() => defaultHistoryPreferences)
-            const page = preferences ? await readOpeningHistory(connection.request, thread, sqliteHome, preferences)
-              : await readThreadTurns(connection.request, { threadId, limit: 25, sortDirection: 'desc', itemsView: 'full' })
             const fromCursor = !replace && itemCursor && resumeCursor ? resumeCursor : itemCursor
-            tail = createHistoryTail(connection.request, thread, page, fromCursor, fromCursor === itemCursor ? itemHead : undefined)
+            const preferences = await readPreferences?.().catch(() => defaultHistoryPreferences)
+            const page = preferences ? await readOpeningHistory(connection.request, thread, sqliteHome, preferences,
+              fromCursor === itemCursor ? itemHead : undefined)
+              : await readThreadTurns(connection.request, { threadId, limit: 25, sortDirection: 'desc', itemsView: 'full' })
+            const anchor = fromCursor === itemCursor && itemHead ? { turnId: itemHead.turnId, itemId: itemHead.itemId } : undefined
+            tail = createHistoryTail(connection.request, thread, page, fromCursor, anchor)
             awaitingPreview = !thread.name && !thread.preview
             const writing = writeHistory(encodeFrame({ type: 'snapshot', page, status: thread.status, readState, historyMode: thread.historyMode,
               planMode: readDraftPlanMode?.(threadId), goal,

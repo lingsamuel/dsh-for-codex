@@ -1334,6 +1334,100 @@ test('轮内详情按原生顺序补齐摘要，保留已有消息身份', async
   assert.deepEqual(cursors, [null, 'next'])
 })
 
+test('没有更早轮次时，仍从最近活动自动补齐长轮次', { timeout: 1500 }, async t => {
+  const source = mockTransport(t)
+  const history = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const details = history.session.projections.faceOf('historyDetails')
+  const requests = []
+  const recent = { ...answer, id: 'recent', text: '最近的活动' }
+  const earlier = { ...answer, id: 'earlier', text: '较早的活动' }
+  const last = Promise.withResolvers()
+  const latestShown = Promise.withResolvers()
+  const finished = Promise.withResolvers()
+  const replies = () => history.events.getSnapshot().entries.filter(({ event }) => event.type === 'assistant/message')
+    .map(({ event }) => event.data.message.id)
+  t.after(() => last.resolve())
+  t.after(history.events.subscribe(() => { if (replies().includes('recent')) latestShown.resolve() }))
+  t.after(details.subscribe(() => { if (!details.getSnapshot().long) finished.resolve() }))
+  globalThis.fetch = async target => {
+    const url = new URL(target)
+    requests.push([url.pathname, url.searchParams.get('sortDirection'), url.searchParams.get('cursor')])
+    if (url.searchParams.has('cursor')) {
+      await last.promise
+      return Response.json({ data: [earlier, ask], nextCursor: null })
+    }
+    return Response.json({ data: [answer, recent], nextCursor: 'before-recent' })
+  }
+  t.after(history.session.attachHistoryView({ prepend: operation => operation() }))
+  await source().onmessage({ data: JSON.stringify({ type: 'snapshot', mode: 'live', historyMode: 'paginated',
+    preferences: { openTurns: 15, manualTurns: 15, prefetch: false },
+    page: { data: [{ ...turn('long', 'completed', [ask, answer]), itemsView: 'summary' }] },
+  }) })
+  await Promise.race([latestShown.promise, new Promise(setImmediate)])
+  assert.deepEqual(replies(), ['recent', 'answer'])
+  last.resolve()
+  await finished.promise
+  assert.deepEqual(replies(), ['earlier', 'recent', 'answer'])
+  assert.deepEqual(requests, [
+    ['/api/codex/history-items', 'desc', null], ['/api/codex/history-items', 'desc', 'before-recent'],
+  ])
+})
+
+test('进行中的长轮次从首屏锚点向前补齐，同时保留实时追加和终态', { timeout: 1500 }, async t => {
+  const source = mockTransport(t)
+  const history = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const recent = { ...answer, id: 'recent' }
+  const prior = { ...answer, id: 'prior' }
+  const requested = Promise.withResolvers()
+  const page = Promise.withResolvers()
+  const finished = Promise.withResolvers()
+  const details = history.session.projections.faceOf('historyDetails')
+  const replies = () => history.events.getSnapshot().entries.flatMap(({ event }) =>
+    event.type === 'assistant/message' ? [event.data.message.id] : [])
+  globalThis.fetch = async input => {
+    requested.resolve(new URL(input))
+    return page.promise
+  }
+  t.after(() => page.resolve(Response.json({ data: [], nextCursor: null })))
+  t.after(history.session.attachHistoryView({ prepend: operation => operation() }))
+  t.after(details.subscribe(() => { if (!details.getSnapshot().long) finished.resolve() }))
+  await emit({ type: 'snapshot', mode: 'live', historyMode: 'paginated', page: { data: [
+    { ...turn('long', 'inProgress', [ask, recent]), itemsView: 'summary', historyItemsBefore: recent.id },
+  ] } })
+  assert.deepEqual(replies(), ['recent'])
+  assert.equal((await requested.promise).searchParams.get('beforeItem'), recent.id)
+  await emit({ type: 'change', turn: { id: 'long', status: 'completed' }, items: [answer] })
+  assert.deepEqual(replies(), ['recent', 'answer'])
+  page.resolve(Response.json({ data: [prior, ask], nextCursor: null }))
+  await finished.promise
+  assert.deepEqual(replies(), ['prior', 'recent', 'answer'])
+  assert.equal(history.events.getSnapshot().entries.at(-1).event.type, 'turn/end')
+})
+
+test('没有续读检查点的新快照会补齐同轮新增锚点之前的活动', { timeout: 1500 }, async t => {
+  const source = mockTransport(t)
+  const history = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = items => source().onmessage({ data: JSON.stringify({ type: 'snapshot', mode: 'live', historyMode: 'paginated',
+    page: { data: [items] } }) })
+  const saved = { ...answer, id: 'saved' }
+  const missing = { ...answer, id: 'missing' }
+  const recent = { ...answer, id: 'recent' }
+  const updated = Promise.withResolvers()
+  const replies = () => history.events.getSnapshot().entries.flatMap(({ event }) =>
+    event.type === 'assistant/message' ? [event.data.message.id] : [])
+  globalThis.fetch = async url => {
+    assert.equal(new URL(url).searchParams.get('beforeItem'), recent.id)
+    return Response.json({ data: [missing, saved, ask], nextCursor: null })
+  }
+  t.after(history.session.attachHistoryView({ prepend: operation => operation() }))
+  t.after(history.events.subscribe(() => { if (replies().includes('missing')) updated.resolve() }))
+  await emit({ ...turn('long', 'inProgress', [ask, saved]), itemsView: 'full' })
+  await emit({ ...turn('long', 'inProgress', [ask, recent]), itemsView: 'summary', historyItemsBefore: recent.id })
+  await Promise.race([updated.promise, new Promise(setImmediate)])
+  assert.deepEqual(replies(), ['saved', 'missing', 'recent'])
+})
+
 test('手动继续读取时先发布已收到的一轮，后续轮次到达后再向前插入', async t => {
   const source = mockTransport(t)
   const second = Promise.withResolvers()

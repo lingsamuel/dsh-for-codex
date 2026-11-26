@@ -31,16 +31,48 @@ function previewText(value) {
   return typeof value === 'string' && value.length > 512 ? `${value.slice(0, 512)}…` : value
 }
 
-function boundedSummary(turn, maxBytes) {
-  if (jsonBytes(turn) <= maxBytes) return turn
-  const items = (turn.items ?? []).filter(item => ['userMessage', 'agentMessage'].includes(item.type)).map(item => {
-    const { id, type, startedAtMs, completedAtMs, phase } = item
-    const identity = { id, type, startedAtMs, completedAtMs, phase, historyPreview: true }
-    if (item.type === 'agentMessage') return { ...identity, text: previewText(item.text) }
+function previewItem(item) {
+  const { id, type, startedAtMs, completedAtMs, phase, status } = item
+  const identity = { id, type, startedAtMs, completedAtMs, phase, status, historyPreview: true }
+  if (type === 'userMessage') {
     const text = item.content?.find(part => part.type === 'text')?.text
     return { ...identity, content: text === undefined ? [] : [{ type: 'text', text: previewText(text) }] }
-  })
+  }
+  if (type === 'reasoning') return { ...identity, summary: [previewText(item.summary?.join('\n\n') ?? '')] }
+  if (type === 'fileChange') return { ...identity,
+    changes: (item.changes ?? []).slice(0, 3).map(({ path, diff }) => ({ path, diff: previewText(diff) })) }
+  if (type === 'commandExecution') {
+    const output = item.aggregatedOutput
+    return { ...identity, command: previewText(item.command), cwd: item.cwd, exitCode: item.exitCode,
+      aggregatedOutput: output?.length > 512 ? `…${output.slice(-512)}` : output }
+  }
+  if (type === 'agentMessage' || type === 'plan') return { ...identity, text: previewText(item.text) }
+  if (type === 'enteredReviewMode' || type === 'exitedReviewMode') return { ...identity, review: previewText(item.review) }
+  if (type === 'subAgentActivity') return { ...identity, kind: item.kind, agentThreadId: item.agentThreadId, agentPath: item.agentPath }
+  return { ...identity, tool: item.tool, name: item.name, output: typeof item.output === 'string' ? previewText(item.output) : undefined }
+}
+
+function boundedSummary(turn, maxBytes) {
+  if (jsonBytes(turn) <= maxBytes) return turn
+  const items = (turn.items ?? []).filter(item => ['userMessage', 'agentMessage'].includes(item.type)).map(previewItem)
   return { ...turn, items }
+}
+
+/** 首屏借用实时检查点已经读取的条目。只有交付完整记录时，后续详情才能越过此锚点。 */
+function includeLatestItem(summary, item, maxItems, maxBytes) {
+  const index = summary.items.findIndex(entry => entry.id === item.id)
+  if (index < 0 && summary.items.length >= maxItems) return summary
+  // 检查点先于轮次摘要读取。若摘要已包含更晚的回复，交给后台直接读取真实尾页。
+  if (index >= 0 ? index !== summary.items.length - 1 : summary.items.some(entry => entry.type === 'agentMessage'
+    && !(entry.startedAtMs != null && item.startedAtMs != null && entry.startedAtMs < item.startedAtMs))) return summary
+  const items = summary.items.slice()
+  const position = index < 0 ? items.length : index
+  items[position] = item
+  const full = { ...summary, items, historyItemsBefore: item.id }
+  if (jsonBytes(full) <= maxBytes) return full
+  items[position] = previewItem(item)
+  const bounded = { ...summary, items }
+  return jsonBytes(bounded) <= maxBytes ? bounded : summary
 }
 
 function legacySummary(turn) {
@@ -50,9 +82,9 @@ function legacySummary(turn) {
 }
 
 /** 按原生轮内游标读一页，供首屏挑选及按需详情使用。 */
-export async function readHistoryItemPage(request, threadId, turnId, cursor, limit = itemPageSize) {
+export async function readHistoryItemPage(request, threadId, turnId, cursor, limit = itemPageSize, sortDirection = 'asc') {
   const page = await request('thread/items/list', {
-    threadId, turnId, limit, sortDirection: 'asc', ...(cursor != null && { cursor }),
+    threadId, turnId, limit, sortDirection, ...(cursor != null && { cursor }),
   })
   return { data: page.data.map(flattenHistoryItem), nextCursor: page.nextCursor }
 }
@@ -79,7 +111,7 @@ async function readFullTurn(request, threadId, turn, estimate, maxItems, maxByte
 }
 
 /** 首屏保留最近轮次的可读内容，正文和更早的游标按实际可交付量确定。 */
-export async function readOpeningHistory(request, thread, sqliteHome, preferences) {
+export async function readOpeningHistory(request, thread, sqliteHome, preferences, head) {
   const { id: threadId, historyMode } = thread
   const params = { threadId, limit: Math.min(preferences.openTurns, 100), sortDirection: 'desc' }
   const paginated = historyMode === 'paginated'
@@ -102,6 +134,12 @@ export async function readOpeningHistory(request, thread, sqliteHome, preference
       maxItems - count + summaryCount, maxBytes - bytes + summaryBytes - 1)
     if (!full) {
       if (index >= keep) break
+      if (index === 0 && head?.turnId === turn.id && head.item) {
+        const recent = includeLatestItem(summary, head.item, maxItems - count + summaryCount, maxBytes - bytes + summaryBytes)
+        data[index] = recent
+        bytes += jsonBytes(recent) - summaryBytes
+        count += recent.items.length - summaryCount
+      }
       continue
     }
     data[index] = full

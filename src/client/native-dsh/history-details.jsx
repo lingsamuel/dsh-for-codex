@@ -5,8 +5,8 @@ const locale = 'codex.history.details'
 const tail = 'conversation.chat.turnTail'
 const flow = 'conversation.chat.flow'
 const labels = {
-  zh: { load: '加载本轮详情', loading: '正在加载本轮详情…', error: '无法加载本轮详情。', retry: '重试加载本轮详情' },
-  en: { load: 'Load turn details', loading: 'Loading turn details…', error: 'Could not load turn details.', retry: 'Retry loading turn details' },
+  zh: { loading: '正在加载本轮详情…', error: '无法加载本轮详情。', retry: '重试加载本轮详情' },
+  en: { loading: 'Loading turn details…', error: 'Could not load turn details.', retry: 'Retry loading turn details' },
 }
 const rowStyle = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }
 const statusStyle = { color: 'var(--dsw-alias-label-secondary)', fontSize: 'var(--dsh-content-font-size-secondary, 13px)' }
@@ -23,8 +23,8 @@ function HistoryDetails({ turnId, historySession, useProjection, t }) {
   }
 
   return <div data-codex-history-details="" style={rowStyle}>
-    <Button type="button" size="sm" variant="ghost" disabled={loading} onClick={load}>{t(error ? 'retry' : 'load')}</Button>
-    <span role="status" style={statusStyle}>{loading ? t('loading') : error ? t('error') : ''}</span>
+    {error && <Button type="button" size="sm" variant="ghost" disabled={loading} onClick={load}>{t('retry')}</Button>}
+    <span role="status" style={statusStyle}>{t(error ? 'error' : 'loading')}</span>
   </div>
 }
 
@@ -33,7 +33,7 @@ function openTurnId({ timeline }) {
   return turn?.status === 'open' ? turn.start?.data.codexTurnId : undefined
 }
 
-/** 在摘要所属的轮次显示分页详情入口。会话负责合并原生条目和取消失效的读取。 */
+/** 在摘要所属的轮次显示补读状态和失败重试。会话负责合并原生条目和取消失效的读取。 */
 export function installHistoryDetails(ctx) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['sessions'], scope => {

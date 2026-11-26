@@ -47,6 +47,16 @@ test('轻量首屏完整加载配置允许的十五轮，并保留更早的轮�
   assert.equal(page.nextCursor, 'p15')
 })
 
+test('超预算的最新轮次首屏保留已保存的最近活动', async () => {
+  const { request } = fixture([20, 2, 2])
+  const latest = { id: 'turn-0-19', type: 'commandExecution', status: 'completed', aggregatedOutput: '最近一段输出' }
+  const page = await history.readOpeningHistory(request, thread, undefined, settings, { turnId: 'turn-0', item: latest })
+  const [head] = page.data
+  assert.deepEqual(head.items, [{ id: 'turn-0-0', type: 'userMessage' }, latest])
+  assert.equal(head.historyItemsBefore, latest.id)
+  assert.equal(head.itemsView, 'summary')
+})
+
 test('旧格式先发送有界摘要，展开时用原生游标取回完整轮次', async () => {
   const { request } = fixture([2, 13, 2, 8])
   const page = await history.readOpeningHistory(request, { ...thread, historyMode: 'legacy' }, undefined, settings)
