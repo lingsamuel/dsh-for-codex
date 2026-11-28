@@ -1,5 +1,6 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
+import { readWorkspacePathIdentities } from '../api.js'
 
 const pathAliasesKey = 'dsh.aggregate.workspace-paths'
 const absolute = path => typeof path === 'string' && isAbsoluteWorkspacePath(path)
@@ -34,12 +35,7 @@ export function createAggregateWorkspacePaths(signal, workspaceStores) {
 
   async function resolve(paths, active) {
     try {
-      const url = new URL('api/aggregate/workspace-paths', document.baseURI)
-      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ paths }), cache: 'no-store', signal: active })
-      if (!response.ok) throw new Error('无法核对工作目录。')
-      const { paths: identities } = await response.json()
-      if (!identities || typeof identities !== 'object') throw new Error('工作目录身份响应无效。')
+      const identities = await readWorkspacePathIdentities(paths, active)
       if (active.aborted) return
 
       const confirmed = paths.filter(path => absolute(identities[path])).map(path => [path, identities[path]])

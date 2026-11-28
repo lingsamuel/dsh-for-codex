@@ -15,6 +15,17 @@ export function readPage(collection, parameters, signal) {
   return fetchResult(url, { signal })
 }
 
+/** 由 Host 返回真实目录路径，供工作区聚合及目录定位核对别名。 */
+export async function readWorkspacePathIdentities(paths, signal) {
+  const url = new URL('api/aggregate/workspace-paths', document.baseURI)
+  const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ paths }), cache: 'no-store', signal })
+  if (!response.ok) throw new Error('无法核对工作目录。')
+  const { paths: identities } = await response.json()
+  if (!identities || typeof identities !== 'object') throw new Error('工作目录身份响应无效。')
+  return identities
+}
+
 export function requestSessionMarkdown(threadId, signal) {
   const url = new URL('api/codex/session-export', document.baseURI)
   url.searchParams.set('threadId', threadId)
