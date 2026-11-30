@@ -525,7 +525,7 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
         if (error instanceof CodexRpcError) {
           const { reason, newSessionRecovery } = error.data ?? {}
           const recovery = reason === 'worktree-delivery-unconfirmed' || reason === 'worktree-input-changed'
-          return json({ error: error.message, ...(reason && { reason }), ...(recovery && { worktreeRecovery }), ...(newSessionRecovery && { newSessionRecovery }) }, reason ? 409
+          return json({ error: error.message, ...(reason && { reason }), ...(recovery && { worktreeRecovery }), ...(newSessionRecovery && { newSessionRecovery }) }, reason === 'request-too-large' ? 413 : reason ? 409
             : error.code === -32600 || error.code === -32602 ? 400 : 502)
         }
         if (worktreeRecovery) return json({ error: '无法确认工作树消息的投递结果。可重试原消息或打开目标会话检查。', worktreeRecovery }, 503)

@@ -5,6 +5,8 @@ import { promisify } from 'node:util'
 import WebSocket from 'ws'
 
 const run = promisify(execFile)
+const maxFrameBytes = 16 * 1024 * 1024
+const maxMessageBytes = 64 * 1024 * 1024
 
 export class CodexRpcError extends Error {
   constructor({ message, code, data }) {
@@ -24,6 +26,27 @@ export async function findCodexSocket(signal) {
   return daemon.socketPath
 }
 
+function sendJson(ws, value, callback) {
+  const message = JSON.stringify(value)
+  const length = Buffer.byteLength(message)
+  if (length > maxMessageBytes) {
+    throw new CodexRpcError({ code: -32602, message: '消息太大。请压缩图片或分次发送。', data: { reason: 'request-too-large' } })
+  }
+  if (length <= maxFrameBytes) {
+    ws.send(message, callback)
+    return
+  }
+  // App Server 按 WebSocket 帧限制大小。按 UTF-8 字节分帧，让原生端重组同一条 JSON 消息。
+  const bytes = Buffer.from(message)
+  for (let offset = 0; offset < bytes.length; offset += maxFrameBytes) {
+    const end = Math.min(offset + maxFrameBytes, bytes.length)
+    const fin = end === bytes.length
+    ws.send(bytes.subarray(offset, end), { binary: false, fin }, error => {
+      if (error || fin) callback(error)
+    })
+  }
+}
+
 /** 接收原生 RPC 回复、服务端请求与 daemon 广播。onMessage 同时收到原始消息的字节数。 */
 export async function openCodexReader(socketPath, signal, onMessage = () => {}) {
   const setup = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
@@ -31,7 +54,7 @@ export async function openCodexReader(socketPath, signal, onMessage = () => {}) 
   setup.throwIfAborted()
   const ws = new WebSocket('ws://localhost/', {
     createConnection: () => createConnection({ path: endpoint }),
-    maxPayload: 64 * 1024 * 1024,
+    maxPayload: maxMessageBytes,
   })
   let nextId = 0
   let failure
@@ -84,9 +107,13 @@ export async function openCodexReader(socketPath, signal, onMessage = () => {}) 
       reject(new Error('Codex App Server 未及时响应。'))
     }, 15_000)
     pending.set(id, { resolve, reject, timer })
-    ws.send(JSON.stringify({ id, method, params }), error => {
-      if (error) close(error)
-    })
+    try {
+      sendJson(ws, { id, method, params }, error => { if (error) close(error) })
+    } catch (error) {
+      pending.delete(id)
+      clearTimeout(timer)
+      reject(error)
+    }
     return promise
   }
 
@@ -94,7 +121,7 @@ export async function openCodexReader(socketPath, signal, onMessage = () => {}) 
   async function respond(id, result) {
     if (failure) throw failure
     await new Promise((resolve, reject) => {
-      ws.send(JSON.stringify({ id, result }), error => {
+      sendJson(ws, { id, result }, error => {
         if (error) {
           close(error)
           reject(error)
