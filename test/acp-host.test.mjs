@@ -8,6 +8,7 @@ import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
 
 const cwd = process.cwd()
+const existingUpdatedAt = '2020-01-02T00:00:00Z'
 
 // 夹具从真正的 ACP SDK Agent 启动。跨进程日志核对浏览器重试是否重复发送了原生请求。
 async function fixture() {
@@ -15,7 +16,7 @@ async function fixture() {
   const { appendFileSync, existsSync } = await import('node:fs')
   const { Writable, Readable } = await import('node:stream')
   const { ACP_FIXTURE_LOG: file, ACP_FIXTURE_CAPABILITIES: capabilityMode, ACP_FIXTURE_SECRET: secret,
-    ACP_FIXTURE_VARIANT: variant } = process.env
+    ACP_FIXTURE_VARIANT: variant, ACP_FIXTURE_UPDATED_AT: existingUpdatedAt } = process.env
   const marker = process.argv[1]
   const record = (method, params = {}) => appendFileSync(file,
     JSON.stringify({ method, ...params, ...(variant && { variant }), ...(marker && { marker }) }) + '\n')
@@ -50,7 +51,8 @@ async function fixture() {
       return params.cursor ? {
         sessions: [{ sessionId: 'next-page', cwd: params.cwd ?? process.cwd() }],
       } : {
-        sessions: [{ sessionId: 'existing', cwd: params.cwd ?? process.cwd(), title: 'CLI session' }], nextCursor: 'next',
+        sessions: [{ sessionId: 'existing', cwd: params.cwd ?? process.cwd(), title: 'CLI session', updatedAt: existingUpdatedAt }],
+        nextCursor: 'next',
       }
     })
     .onRequest(methods.agent.session.new, ({ params }) => {
@@ -137,7 +139,8 @@ async function host(t, capabilities = 'full', watchSettings = false) {
   })
   const configuration = { id: 'fixture', name: 'Fixture Agent', command: process.execPath,
     args: ['--input-type=module', '--eval', `(${fixture.toString()})()`],
-    env: { ACP_FIXTURE_LOG: file, ACP_FIXTURE_SECRET: secret, ACP_FIXTURE_CAPABILITIES: capabilities },
+    env: { ACP_FIXTURE_LOG: file, ACP_FIXTURE_SECRET: secret, ACP_FIXTURE_CAPABILITIES: capabilities,
+      ACP_FIXTURE_UPDATED_AT: existingUpdatedAt },
   }
   let publishSettings
   const subscribe = publish => {
@@ -313,7 +316,7 @@ for (const remove of [false, true]) {
   test(`${operation} ACP 来源后刷新仍能发现正在审批的轮次，结束后收起来源`, { timeout: 7_000 }, async t => {
     const { configuration, json, fetch, action, watch, messages, update, drainingAgents } = await host(t, 'full', true)
     const browser = new AbortController()
-    const { sessions } = await json('sessions', { agentId: 'fixture' })
+    await json('sessions', { agentId: 'fixture' })
     const observed = await watch('existing', 'fixture', browser.signal)
     await observed(state => state.status === 'idle')
     const input = prompt('existing', 'while-disabling', 'approval')
@@ -325,7 +328,7 @@ for (const remove of [false, true]) {
     assert.deepEqual(await json('agents'), { agents: [] })
     assert.deepEqual(drainingAgents(), [{ id: 'fixture', name: 'Fixture Agent' }])
     browser.abort()
-    assert.deepEqual((await json('sessions', { agentId: 'fixture' })).sessions, [sessions[0]])
+    assert.deepEqual((await json('sessions', { agentId: 'fixture' })).sessions, [pending.info])
     assert.deepEqual((await json('sessions', { agentId: 'fixture', cwd: join(cwd, 'other') })).sessions, [])
     assert.equal((await messages()).filter(event => event.method === 'list').length, 2)
     assert.equal((await fetch('watch', { agentId: 'fixture', sessionId: 'next-page', cwd })).status, 404)
@@ -353,9 +356,11 @@ test('无可选能力时保持已建会话可用，配置仅在 Host 持有', { 
   assert.deepEqual(await json('agents'), { agents: [{ id: 'fixture', name: 'Fixture Agent' }] })
   assert.deepEqual(await messages(), [])
   assert.deepEqual(await json('sessions', { agentId: 'fixture' }), { sessions: [], capabilities: {} })
+  const beforeCreation = Date.now()
   const { session } = await action({ action: 'new', cwd })
   assert.equal(session.sessionId, 'new-native')
   assert.equal(session.cwd, cwd)
+  assert.ok(Date.parse(session.updatedAt) >= beforeCreation)
   assert.deepEqual(await json('sessions', { agentId: 'fixture', cwd }), { sessions: [session], capabilities: {} })
   const until = await watch(session.sessionId)
   await until(state => state.status === 'idle')
@@ -365,6 +370,7 @@ test('无可选能力时保持已建会话可用，配置仅在 Host 持有', { 
   assert.equal(result.log[1].update.content.text, 'new prompt')
   assert.equal(result.log[1].replay, false)
   assert.equal(result.log[2].stopReason, 'end_turn')
+  assert.equal(Date.parse(result.info.updatedAt), result.log.at(-1).time)
   await action(prompt(session.sessionId, 'web-2', 'fail'))
   const failed = await until(finished(2))
   assert.ok(failed.log.at(-1).error)
@@ -386,6 +392,7 @@ test('分页发现并重放原始会话，审批和取消送回同一个 Agent',
   const until = await watch('existing')
   const opened = await until(state => state.status === 'idle')
   assert.equal(opened.info.title, 'CLI session')
+  assert.equal(opened.info.updatedAt, existingUpdatedAt)
   assert.deepEqual(opened.log.map(entry => [entry.kind, entry.replay, entry.update.content.text]), [
     ['update', true, 'previous prompt'], ['update', true, 'previous answer'],
   ])
@@ -395,12 +402,15 @@ test('分页发现并重放原始会话，审批和取消送回同一个 Agent',
   await action({ action: 'config', sessionId: 'existing', configId: 'trace', value: true })
   const toggled = await until(state => state.configOptions[1]?.currentValue === true)
   assert.equal(toggled.configOptions[0].currentValue, 'high')
+  assert.equal(toggled.info.updatedAt, existingUpdatedAt)
 
+  let lastUpdatedAt
   for (const [index, optionId] of ['allow-native', 'reject-native', undefined, undefined].entries()) {
     const input = prompt('existing', `web-${index}`, 'approval')
     const receipts = await Promise.all([action(input), action(input)])
     assert.deepEqual(receipts, [{ accepted: true }, { accepted: true }])
     const pending = await until(state => state.permissions.length === 1)
+    assert.equal(Date.parse(pending.info.updatedAt), pending.log.at(-1).time)
     const [{ requestId, options }] = pending.permissions
     assert.deepEqual(options.map(option => option.optionId), ['allow-native', 'reject-native'])
     if (index === 0) await action({ action: 'permission', sessionId: 'existing', requestId, optionId: 'invalid' }, 400)
@@ -409,6 +419,8 @@ test('分页发现并重放原始会话，审批和取消送回同一个 Agent',
     const result = await until(finished(index + 1))
     assert.equal(result.log.at(-1).stopReason, optionId ? 'end_turn' : 'cancelled')
     assert.equal(result.permissions.length, 0)
+    assert.equal(Date.parse(result.info.updatedAt), result.log.at(-1).time)
+    lastUpdatedAt = result.info.updatedAt
   }
   // SDK 的通知写入断言以 Agent 读到通知为准。轮次结束先于夹具记录时继续等这条记录。
   const deadline = Date.now() + 2_000
@@ -429,6 +441,8 @@ test('分页发现并重放原始会话，审批和取消送回同一个 Agent',
     { outcome: 'cancelled' }, { outcome: 'cancelled' },
   ])
   assert.deepEqual(received.find(event => event.method === 'cancel'), { method: 'cancel', sessionId: 'existing' })
+  const refreshed = await json('sessions', { agentId: 'fixture' })
+  assert.equal(refreshed.sessions.find(row => row.sessionId === 'existing').updatedAt, lastUpdatedAt)
 })
 
 test('仅有续接能力时使用原始会话 ID，历史保持为空', { timeout: 7_000 }, async t => {

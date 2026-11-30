@@ -156,8 +156,9 @@ test('独立 ACP 页面登记工作目录并路由到唯一 Agent，展示身份
 
 test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用原生对话视图', async t => {
   const { aggregate, conversation, calls, emit } = await fixture(t)
+  const row = () => aggregate.sessions.list.getSnapshot().byId[displayId]
   assert.deepEqual(aggregate.sessions.list.getSnapshot().ids, [rawId, displayId])
-  assert.equal(aggregate.sessions.list.getSnapshot().byId[displayId].displayTitle, info.title)
+  assert.equal(row().displayTitle, info.title)
   assert.deepEqual(aggregate.workspaces.list.getSnapshot().items[0].sessionIds, [rawId, displayId])
   const reference = aggregate.sessions.retain(displayId, { source: 'mainView', facets: { conversation: true } })
   t.after(() => reference.release())
@@ -192,14 +193,19 @@ test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用
   assert.equal(session.getSnapshot().pendingSubmissions.length, 0)
   assert.equal(session.getSnapshot().running, true)
   assert.equal(eventSource.getSnapshot().entries.filter(({ event }) => event.type === 'tool/call').length, 1)
+  const updatedAt = '2026-11-26T00:00:00Z'
   await emit([...previous, submitted, update('agent_message_chunk', '新'),
     tool('tool_call', { title: '跑检查', status: 'in_progress' }),
     tool('tool_call_update', { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '通过' } }] }),
-    update('agent_message_chunk', '结果'), done('end_turn')], 'idle')
+    update('agent_message_chunk', '结果'), done('end_turn')], 'idle', { info: { ...info, updatedAt } })
   assert.equal(eventSource.getSnapshot().entries
     .find(({ event }) => event.type === 'tool/result').event.data.message.content[0].text, '通过')
   assert.equal(session.getSnapshot().running, false)
   assert.ok(text().includes('结果'))
+  assert.equal(row().updatedAt, Date.parse(updatedAt))
+  assert.equal(calls.filter(([path]) => path.endsWith('/sessions')).length, 1)
+  await aggregate.sessions.refresh()
+  assert.equal(row().updatedAt, Date.parse(updatedAt))
 })
 
 test('ACP 来源转发权限、配置与取消，并允许同一原生会话继续', async t => {

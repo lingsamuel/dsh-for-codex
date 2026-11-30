@@ -79,6 +79,10 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   function remember(sessionId, info, observed) {
     const previous = infos.get(sessionId)
     const next = { ...previous, ...info, ...observed }
+    // 目录请求和实时快照可能乱序到达，保留已经显示的较新时间。
+    const previousTime = Date.parse(previous?.updatedAt)
+    const nextTime = Date.parse(next.updatedAt)
+    if (Number.isFinite(previousTime) && !(nextTime >= previousTime)) next.updatedAt = previous.updatedAt
     if (previous && Object.keys(next).every(key => next[key] === previous[key])) return false
     infos.set(sessionId, next)
     return true

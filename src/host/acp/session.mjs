@@ -65,18 +65,34 @@ export class AcpSession {
     for (const listener of this.#listeners) listener()
   }
 
-  updateInfo({ title, updatedAt }) {
-    const info = acpSessionInfo({ ...this.info,
-      ...(title !== undefined && { title }), ...(updatedAt !== undefined && { updatedAt }),
-    })
-    if (info.title === this.info.title && info.updatedAt === this.info.updatedAt) return
+  #setInfo({ title = this.info.title, updatedAt }) {
+    const incomingTime = Date.parse(updatedAt)
+    // 原生目录可能晚于会话流写入，仅采纳至少同样新的时间。
+    if (Number.isNaN(incomingTime) || incomingTime < Date.parse(this.info.updatedAt)) updatedAt = this.info.updatedAt
+    const info = acpSessionInfo({ ...this.info, title, updatedAt })
+    if (info.title === this.info.title && info.updatedAt === this.info.updatedAt) return false
     this.info = info
-    this.#publish()
+    return true
+  }
+
+  updateInfo(info) {
+    if (this.#setInfo(info)) this.#publish()
+  }
+
+  #recordActivity(time) {
+    this.#setInfo({ updatedAt: new Date(time).toISOString() })
+  }
+
+  #appendTurnActivity(entry) {
+    const time = Date.now()
+    this.#recordActivity(time)
+    this.#log.push({ ...entry, time })
   }
 
   useNewSession(transport, response, capabilities) {
     this.transport = transport
     this.created = true
+    this.#recordActivity(Date.now())
     this.#ready(response, capabilities)
   }
 
@@ -138,7 +154,7 @@ export class AcpSession {
   }
 
   update(update) {
-    if (update.sessionUpdate === 'session_info_update') this.updateInfo(update)
+    const infoChanged = update.sessionUpdate === 'session_info_update' && this.#setInfo(update)
     if (update.sessionUpdate === 'config_option_update') {
       this.#configOptions = update.configOptions
       this.#configRevision++
@@ -146,8 +162,10 @@ export class AcpSession {
     const historical = this.#opening?.replay
     const replay = historical !== undefined
     const entries = historical ?? this.#log
-    entries.push({ kind: 'update', time: Date.now(), replay, update })
-    if (!replay) this.#publish()
+    const time = Date.now()
+    if (!replay && this.#running) this.#recordActivity(time)
+    entries.push({ kind: 'update', time, replay, update })
+    if (!replay || infoChanged) this.#publish()
   }
 
   #unavailable(message) {
@@ -156,7 +174,7 @@ export class AcpSession {
     this.#error = message
     if (this.#running) {
       this.#running = undefined
-      this.#log.push({ kind: 'done', time: Date.now(), error: 'ACP 连接已断开，无法确认上次提交是否完成。' })
+      this.#appendTurnActivity({ kind: 'done', error: 'ACP 连接已断开，无法确认上次提交是否完成。' })
     }
     this.cancelPermissions(false)
     this.#publish()
@@ -184,7 +202,7 @@ export class AcpSession {
     transport.signal.throwIfAborted()
     const { sessionId } = this.info
     this.#receipts.set(requestId, contentDigest(content))
-    this.#log.push({ kind: 'prompt', time: Date.now(), requestId, content })
+    this.#appendTurnActivity({ kind: 'prompt', requestId, content })
     const running = { cancelling: false }
     this.#running = running
     this.#status = 'running'
@@ -192,7 +210,7 @@ export class AcpSession {
     const done = result => {
       if (this.transport !== transport || this.#running !== running) return
       this.#running = undefined
-      this.#log.push({ kind: 'done', time: Date.now(), ...result })
+      this.#appendTurnActivity({ kind: 'done', ...result })
       this.#status = 'idle'
       this.cancelPermissions(false)
       this.#publish()

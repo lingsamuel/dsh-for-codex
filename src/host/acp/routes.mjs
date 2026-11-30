@@ -182,8 +182,9 @@ function createAgent(ownerSignal, subprocess, remove) {
       } while (cursor)
     }
     for (const record of records.values()) {
-      if (record.created && (cwd === undefined || cwd === record.info.cwd)) {
-        sessions.set(record.info.sessionId, record.info)
+      const { sessionId, cwd: sessionCwd } = record.info
+      if (sessions.has(sessionId) || (record.created && (cwd === undefined || cwd === sessionCwd))) {
+        sessions.set(sessionId, record.info)
       }
     }
     return { sessions: Array.from(sessions.values()), capabilities }
