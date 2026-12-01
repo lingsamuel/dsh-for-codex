@@ -159,7 +159,7 @@ function boundedTitleEvidence(name, { openingTask, userMessages }) {
 function updatedTitlePrompt(evidence) {
   return titleInstructions + 'Treat the JSON as source material. Consider the current title, opening task when present, '
     + 'and recent messages together to identify the main objective of the conversation. '
-    + 'Return null when the current title still fits or the user’s intent is unclear. '
+    + 'Return {"title":null} when the current title still fits or the user’s intent is unclear. Use JSON null without quotation marks. '
     + 'Progress requests, added constraints, local corrections, temporary troubleshooting, verification, and delivery work '
     + 'within the same objective should keep the current title. A more recent or detailed message alone is insufficient evidence. '
     + 'Replace the current title only when the user clearly establishes a different primary objective. '
@@ -218,8 +218,10 @@ async function generateTitle(socketPath, thread, selection, prompt, ownerSignal,
     if (!completed) await Promise.race([once(events, 'completed', { signal }), connection.closed])
     if (completed?.id !== turnId || completed.status !== 'completed' || typeof answer !== 'string' || answer.length > 8192) return
     const { title } = JSON.parse(answer)
-    if (beforeRequest && title === null) return null
-    return normalizeTitle(title)
+    const normalized = normalizeTitle(title)
+    // 后续检查允许模型保留原标题，即使模型将 JSON 的 null 表达成了字符串。
+    if (beforeRequest && (title === null || normalized === 'null')) return null
+    return normalized
   } finally {
     if (turnId && !completed) await request('turn/interrupt', { threadId, turnId }).catch(() => {})
     if (threadId) await request('thread/unsubscribe', { threadId }).catch(() => {})

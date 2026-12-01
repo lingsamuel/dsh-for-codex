@@ -1557,11 +1557,11 @@ test('拟标题模型、强度和开关保存到 Profile，换模型时清除强
 
 test('拟标题注记关闭显示时仍保存，并可在线显示和隐藏', async t => {
   const model = Promise.withResolvers()
-  const title = await titleFixture(t, { followTitle: null, waitForFollow: model.promise })
+  const title = await titleFixture(t, { followTitle: 'null', waitForFollow: model.promise })
   assert.equal((await postCodex(title.get, 'title-settings', { follow: true })).status, 200)
   const first = title.wait('title-saved')
   await title.send()
-  await first
+  const [originalName] = await first
   title.finish()
 
   const control = new AbortController()
@@ -1596,7 +1596,8 @@ test('拟标题注记关闭显示时仍保存，并可在线显示和隐藏', as
   assert.deepEqual(await updatesWhen(updates => updates.length > 0), [{ turnId: 'turn-3', outcome: 'pending' }])
   model.resolve()
   const saved = [{ turnId: 'turn-3', outcome: 'kept' }]
-  assert.deepEqual(await updatesWhen(updates => updates[0]?.outcome === 'kept'), saved)
+  assert.deepEqual(await updatesWhen(updates => updates.length > 0 && updates[0].outcome !== 'pending'), saved)
+  assert.equal(title.thread.name, originalName)
   const reopened = title.openRoutes(title.profile)
   const opening = await (await reopened('/api/codex/turns?threadId=main&opening=1')).json()
   assert.deepEqual(opening.titleUpdates, saved)
