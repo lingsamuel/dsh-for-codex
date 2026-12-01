@@ -50,7 +50,12 @@ function unixMillis(seconds) {
   return Number.isFinite(seconds) ? seconds * 1000 : 0
 }
 
-function workspaceTimes(group, isProject) {
+/** DSH 的最近更新以目录确认的活动为准，保留原生摘要里的时间供其他功能读取。 */
+export function threadActivityTime(thread, activityByThread) {
+  return activityByThread?.[thread.id] ?? unixMillis(thread.updatedAt)
+}
+
+function workspaceTimes(group, isProject, byId) {
   let createdAt = Infinity
   let updatedAt = 0
   for (const thread of group.threads) {
@@ -58,7 +63,7 @@ function workspaceTimes(group, isProject) {
     if (created) createdAt = Math.min(createdAt, created)
     // Codex 读取未保存的草稿时会返回当前时间，不能把它当成对话活动。
     if (isProject || (!thread.archived && !thread.blank)) {
-      updatedAt = Math.max(updatedAt, unixMillis(thread.updatedAt))
+      updatedAt = Math.max(updatedAt, byId[thread.id].updatedAt)
     }
   }
   return {
@@ -80,7 +85,7 @@ function compareWorkspaces(a, b) {
 }
 
 /** 把 Codex 目录和会话投影成 DSH 客户端列表的内存快照。 */
-export function projectCatalog({ projects, threads, selected, workspacePaths, busy, error, childThreads = {}, childCatalogs = {} }) {
+export function projectCatalog({ projects, threads, selected, workspacePaths, busy, error, activityByThread, childThreads = {}, childCatalogs = {} }) {
   const phase = busy || error ? 'pending' : 'ready'
   const ids = threads.map(thread => thread.id)
   const byId = Object.fromEntries([...threads, ...Object.values(childThreads)].map(thread => {
@@ -98,7 +103,7 @@ export function projectCatalog({ projects, threads, selected, workspacePaths, bu
       running: thread.status?.type === 'active',
       retainedBy: selected?.id === thread.id ? mainRetention : noRetention,
       blank: Boolean(thread.blank) && thread.status?.type === 'idle',
-      updatedAt: unixMillis(thread.updatedAt),
+      updatedAt: threadActivityTime(thread, activityByThread),
     }]
   }))
   const projectionsBySession = Object.fromEntries(Object.entries(childCatalogs).map(([id, value]) => {
@@ -118,7 +123,7 @@ export function projectCatalog({ projects, threads, selected, workspacePaths, bu
       ...(group.roots.length > 1 && { roots: group.roots }),
       title: group.name,
       sessionIds: group.threads.map(thread => thread.id),
-      ...workspaceTimes(group, key.startsWith('project:')),
+      ...workspaceTimes(group, key.startsWith('project:'), byId),
     }]
   }).sort(compareWorkspaces)
   return {

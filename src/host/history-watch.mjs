@@ -1,14 +1,13 @@
 import { watch } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { historyProjectionId } from '../shared/history-projection.js'
 
 /** 回退会更换 rollout ID，历史统计和实时检查点须指向同一个原生文件。 */
 export function historyIndexLocation(thread, databaseHome) {
   const database = databaseHome && isAbsolute(databaseHome) && thread?.historyMode !== 'legacy'
     ? join(databaseHome, 'thread_history_1.sqlite') : undefined
-  const replacement = thread?.path && /^rollout-.*_([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl(?:\.zst)?$/i.exec(basename(thread.path))
-  const projectionId = replacement?.[1].toLowerCase() ?? thread?.id
-  return { database, projectionId }
+  return { database, projectionId: historyProjectionId(thread) }
 }
 
 /** 监听本地 Codex 历史文件的变更提示，调用方须通过 App Server 获取内容。 */
@@ -53,7 +52,7 @@ export function watchNativeHistory({ thread, codexHome, sqliteHome }, onChange, 
 }
 
 /** 监听原生文件目录项，保留对新建或替换后的文件的监听。 */
-export function watchNativeFiles(paths, onChange, signal) {
+export function watchNativeFiles(paths, onChange, signal, onError) {
   if (signal.aborted) return false
 
   const directories = new Map()
@@ -69,7 +68,10 @@ export function watchNativeFiles(paths, onChange, signal) {
       const watcher = watch(directory, { signal, persistent: false }, (_, filename) => {
         if (!signal.aborted && files.has(filename)) onChange()
       })
-      watcher.on('error', () => watcher.close())
+      watcher.on('error', () => {
+        watcher.close()
+        if (!signal.aborted) onError?.()
+      })
       watching = true
     } catch {
       // 本地目录可能尚未创建，或不在服务所处的文件系统中。

@@ -54,6 +54,7 @@ const { createCodexHistory } = await import('../src/client/native-dsh/session-ev
 const { createSessionInput } = await import('../src/client/native-dsh/session-input.js')
 const { createCodexControllers } = await import('../src/client/native-dsh/controllers.js')
 const { createHistoryCatalog } = await import('../src/client/catalog.js')
+const { projectCatalog } = await import('../src/client/native-dsh/catalog.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
 const { installCodexQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
@@ -610,6 +611,53 @@ test('运行中有正文且下轮权限有变化时才提示插话范围', async
   state.live.turnPermission = work
   state.running = false
   assert.equal(hint(), undefined)
+})
+
+test('打开已有会话保留排序，真实会话活动可以在首屏加载期间推进', async t => {
+  const sources = []
+  mockTransport(t, sources)
+  const active = { type: 'active', activeFlags: [] }
+  const waiting = { type: 'active', activeFlags: ['waitingOnApproval'] }
+  const threads = ['a', 'b', 'c', 'd', 'e'].map((id, index) => ({ id, cwd: '/workspace', status: active,
+    updatedAt: 105 - index, preview: '已有对话' }))
+  const target = threads.at(-1)
+  const snapshot = () => Response.json({ projects: [], threads, workspacePaths: {}, complete: true })
+  globalThis.fetch = async url => url.pathname.endsWith('/catalog') ? snapshot() : Response.json({ threads: [], workspacePaths: {} })
+  const owner = new AbortController()
+  t.after(() => owner.abort())
+  const catalog = createHistoryCatalog(owner.signal)
+  const emit = (source, frame) => source.onmessage({ data: JSON.stringify(frame) })
+  const ranked = () => Object.values(projectCatalog(catalog.store.getSnapshot()).sessions.byId)
+    .sort((a, b) => b.updatedAt - a.updatedAt).map(row => row.id)
+  const updatedAt = id => projectCatalog(catalog.store.getSnapshot()).sessions.byId[id].updatedAt
+  await emit(sources[0], { type: 'activity', entries: [['a', 80_000]] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(ranked(), ['a', 'b', 'c', 'd', 'e'])
+
+  let releaseHistory
+  t.after(() => releaseHistory?.())
+  catalog.select(target, true)
+  createCodexHistory({ effect(install) { releaseHistory = install() } }, target, catalog)
+  await new Promise(resolve => queueMicrotask(resolve))
+  await emit(sources[1], { type: 'snapshot', page: { data: [turn('existing', 'inProgress', [ask, answer])] },
+    status: active, mode: 'history', threadSummary: { ...target, name: '首屏补齐的标题', updatedAt: 110 } })
+  assert.equal(catalog.store.getSnapshot().threads.find(thread => thread.id === target.id).name, '首屏补齐的标题')
+  assert.deepEqual(ranked(), ['a', 'b', 'c', 'd', 'e'])
+
+  await emit(sources[0], { type: 'activity', entries: [['d', 110_300]] })
+  assert.deepEqual(ranked(), ['d', 'a', 'b', 'c', 'e'])
+  const approval = { type: 'notification', notification: { method: 'thread/status/changed',
+    params: { threadId: target.id, status: waiting } }, thread: { ...target, status: waiting, updatedAt: 110 }, activityAt: 111_000 }
+  await emit(sources[0], approval)
+  assert.deepEqual(ranked(), ['e', 'd', 'a', 'b', 'c'])
+  await emit(sources[0], { ...approval, activityAt: 113_000 })
+  await emit(sources[0], { type: 'activity', entries: [[target.id, 110_900]] })
+  await emit(sources[1], { type: 'snapshot', page: { data: [] }, status: waiting,
+    mode: 'history', replace: true, threadSummary: { ...target, updatedAt: 114 } })
+  assert.equal(updatedAt(target.id), 111_000)
+  await emit(sources[1], { type: 'change', turn: turn('existing', 'inProgress', []),
+    items: [{ ...answer, id: 'new-reply' }], activityAt: 115_000 })
+  assert.equal(updatedAt(target.id), 115_000)
 })
 
 test('网页分叉、CLI 增量和重连补齐共用手动顺序', async t => {

@@ -7,11 +7,12 @@ async function summarize({ thread, readState }) {
 }
 
 /** 原生目录事件尽量使用自带对象。只有标识符的事件单独读取受影响的记录。 */
-export async function readCatalogEvent(notification, request) {
+export async function readCatalogEvent(notification, request, receivedAt) {
   const { method, params } = notification
   switch (method) {
     case 'thread/status/changed': {
-      const update = { type: 'notification', notification }
+      const update = { type: 'notification', notification,
+        ...(params.status.activeFlags?.length && { activityAt: receivedAt }) }
       const status = params.status.type
       const unloaded = status === 'notLoaded'
       if (!unloaded && status !== 'idle' && status !== 'active') return update

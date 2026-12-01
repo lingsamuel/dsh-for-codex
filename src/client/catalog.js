@@ -1,7 +1,9 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { mergePages } from '../shared/pages.js'
+import { historyProjectionId } from '../shared/history-projection.js'
 import { readPage, writeProjectAction, writeThreadAction } from './api.js'
 import { openLiveWatch } from './live-watch.js'
+import { threadActivityTime } from './native-dsh/catalog.js'
 import { subagentAddress } from './native-dsh/subagents.js'
 import { searchCodexThreads } from './thread-search.js'
 
@@ -35,6 +37,10 @@ function threadCreatedAt(thread) {
   return uuidTime ? Number.parseInt(uuidTime[1] + uuidTime[2], 16) : thread.createdAt * 1000
 }
 
+function sortThreadsByActivity(state) {
+  state.threads.sort((a, b) => threadActivityTime(b, state.activityByThread) - threadActivityTime(a, state.activityByThread))
+}
+
 /** 会话状态由侧栏和主区共享，原生数据仅留在页面内存。 */
 export function createHistoryCatalog(signal, open) {
   const openedAt = Date.now()
@@ -49,6 +55,7 @@ export function createHistoryCatalog(signal, open) {
     childCatalogs: {},
     unreadIds: [],
     readStates: {},
+    activityByThread: {},
     workspacePaths: {},
     selected: null,
     readVisit: 0,
@@ -66,6 +73,9 @@ export function createHistoryCatalog(signal, open) {
   let nextReadVisit = 0
   const observedThreads = new Map()
   const observedStatuses = new Map()
+  const catalogStatuses = new Map()
+  const seededActivity = new Set()
+  const activityAliases = new Map()
   const observedReadStates = new Map()
   const searchThreads = new Map()
   const threadChanges = new Map()
@@ -73,6 +83,38 @@ export function createHistoryCatalog(signal, open) {
   const childChanges = new Map()
   const changedPaths = {}
   let followsLocalReceipts = false
+
+  function seedActivity(state, threads) {
+    // 快照、补页和其他摘要只为首次出现的行提供时间。单独的活动帧负责推进排序。
+    for (const thread of threads) {
+      const { id } = thread
+      const projectionId = historyProjectionId(thread)
+      if (projectionId !== id) activityAliases.set(projectionId, id)
+      state.activityByThread[id] = Math.max(state.activityByThread[id] ?? 0,
+        state.activityByThread[projectionId] ?? 0, seededActivity.has(id) ? 0 : threadActivityTime(thread))
+      seededActivity.add(id)
+    }
+  }
+
+  function recordActivity(entries) {
+    const known = store.getSnapshot().activityByThread
+    const newer = entries.flatMap(([id, time]) => {
+      const alias = activityAliases.get(id)
+      return (alias ? [id, alias] : [id]).filter(key => Number.isFinite(time) && time > (known[key] ?? 0))
+        .map(key => [key, time])
+    })
+    if (!newer.length) return
+    store.update(state => {
+      for (const [id, time] of newer) state.activityByThread[id] = Math.max(state.activityByThread[id] ?? 0, time)
+      sortThreadsByActivity(state)
+    })
+  }
+
+  function addsWaitingRequest(previous, status) {
+    // 打开视图会重放已有请求。目录状态新增等待标记才表明原生发生了新的等待。
+    return status?.activeFlags?.some(flag => (flag === 'waitingOnApproval' || flag === 'waitingOnUserInput')
+      && !previous?.activeFlags?.includes(flag))
+  }
 
   function recordNewThreads(state, threads, confirmedCreation = false) {
     const additions = []
@@ -92,12 +134,17 @@ export function createHistoryCatalog(signal, open) {
   }
 
   function publish({ projects, threads, workspacePaths }) {
+    for (const { id, status } of threads) {
+      if (status && !catalogStatuses.has(id)) catalogStatuses.set(id, status)
+    }
     store.update(state => {
       state.projects = liveProjects ?? projects
       const merged = applyChanges(mergePages(mergeArchiveCatalog(threads, archivedThreads), searchThreads.values()), threadChanges)
       state.threads = merged.map(thread => observedStatuses.has(thread.id)
         ? withThreadStatus(thread, observedStatuses.get(thread.id))
         : thread)
+      seedActivity(state, merged)
+      sortThreadsByActivity(state)
       recordNewThreads(state, merged)
       state.readStates = Object.fromEntries(state.threads.flatMap(({ id, readState }) => {
         const receipt = observedReadStates.get(id) ?? readState
@@ -113,8 +160,9 @@ export function createHistoryCatalog(signal, open) {
     })
   }
 
-  async function refreshCompleteCatalog() {
+  async function refreshCompleteCatalog(recover = false) {
     const earlier = new Map(threadChanges)
+    const statusesBefore = recover ? new Map(catalogStatuses) : undefined
     completeReadStarted = true
     const snapshot = await readPage('catalog', { complete: 1, fresh: 1 }, signal)
     // 原生快照涵盖读取前的增量。从此保留新的事件，避免旧启动事件盖住已保存的预览。
@@ -123,6 +171,18 @@ export function createHistoryCatalog(signal, open) {
       if (previous && threadChanges.get(thread.id) === previous) threadChanges.delete(thread.id)
     }
     publish(snapshot)
+    if (statusesBefore) {
+      const waiting = []
+      const checkedAt = Date.now()
+      for (const { id, status } of snapshot.threads) {
+        const previous = statusesBefore.get(id)
+        // 只有已知会话的等待状态变化才代表断线期间的新请求。实时通知优先于较晚返回的清单。
+        if (!status || !previous || catalogStatuses.get(id) !== previous) continue
+        catalogStatuses.set(id, status)
+        if (addsWaitingRequest(previous, status)) waiting.push([id, checkedAt])
+      }
+      recordActivity(waiting)
+    }
   }
 
   async function loadArchived() {
@@ -133,6 +193,7 @@ export function createHistoryCatalog(signal, open) {
       Object.assign(changedPaths, workspacePaths)
       store.update(state => {
         state.threads = applyChanges(mergeArchiveCatalog(state.threads, threads), threadChanges)
+        seedActivity(state, threads)
         recordNewThreads(state, threads)
         for (const { id, readState } of threads) {
           if (readState && !state.readStates[id]) state.readStates[id] = readState
@@ -227,7 +288,7 @@ export function createHistoryCatalog(signal, open) {
         for (const changes of [threadChanges, childChanges, observedStatuses, observedReadStates]) changes.clear()
         liveProjects = undefined
         searchThreads.clear()
-        await refreshCompleteCatalog()
+        await refreshCompleteCatalog(true)
         verified = true
         await loadArchived()
         for (const parentId of Object.keys(store.getSnapshot().childCatalogs)) {
@@ -264,6 +325,7 @@ export function createHistoryCatalog(signal, open) {
     loadChildren,
     resolveSubagent,
     setReadState,
+    recordActivity,
     acceptThread(thread, workspacePaths, confirmedCreation = false) {
       receive({ type: 'thread', id: thread.id, thread, workspacePaths, confirmedCreation })
     },
@@ -325,6 +387,7 @@ export function createHistoryCatalog(signal, open) {
         for (const thread of found) searchThreads.set(thread.id, thread)
         Object.assign(changedPaths, workspacePaths)
         state.threads = mergePages(state.threads, found)
+        seedActivity(state, found)
         recordNewThreads(state, found)
         state.workspacePaths = { ...state.workspacePaths, ...workspacePaths }
       })
@@ -376,12 +439,18 @@ export function createHistoryCatalog(signal, open) {
       backgroundTerminals.set(new Map(Object.entries(frame.byThread)))
     } else if (frame.type === 'account-rate-limits') {
       accountRateLimits.set(frame.windows.length ? frame.windows : null)
+    } else if (frame.type === 'activity') {
+      recordActivity(frame.entries)
     } else if (frame.type === 'unread') catalog.applyUnread(frame)
     else if (frame.type === 'notification') {
       const { method, params } = frame.notification
       if (method === 'thread/status/changed') {
-        catalog.setStatus(params.threadId, params.status)
-        if (frame.thread) receive({ ...frame, type: 'thread', id: params.threadId })
+        const { threadId, status } = params
+        const previous = catalogStatuses.get(threadId)
+        catalogStatuses.set(threadId, status)
+        if (addsWaitingRequest(previous, status)) recordActivity([[threadId, frame.activityAt]])
+        catalog.setStatus(threadId, status)
+        if (frame.thread) receive({ ...frame, type: 'thread', id: threadId })
       }
       if (method === 'thread/readState/changed') catalog.setReadState(params.threadId, params.readState)
     } else if (frame.type === 'thread') {
@@ -414,11 +483,19 @@ export function createHistoryCatalog(signal, open) {
       if (!current) {
         searchThreads.delete(id)
         observedStatuses.delete(id)
+        catalogStatuses.delete(id)
+        seededActivity.delete(id)
+        for (const [projectionId, target] of activityAliases) {
+          if (target === id) activityAliases.delete(projectionId)
+        }
         observedReadStates.delete(id)
       }
       Object.assign(changedPaths, workspacePaths)
       store.update(state => {
-        state.threads = applyChanges(state.threads, [[id, current]]).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+        state.threads = applyChanges(state.threads, [[id, current]])
+        if (current) seedActivity(state, [current])
+        else delete state.activityByThread[id]
+        sortThreadsByActivity(state)
         if (current && !thread.blank) recordNewThreads(state, [current], confirmedCreation)
         Object.assign(state.workspacePaths, workspacePaths)
         if (current && state.selected?.id === id) state.selected = current

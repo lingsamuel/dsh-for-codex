@@ -120,6 +120,53 @@ function openHistoryProjection(directory) {
   return db
 }
 
+test('侧栏后台消息从原生历史增量推进，重连时补齐断开期间的消息', { timeout: 3000 }, async t => {
+  const fixture = await fakeCodex(t, {
+    'thread/list': () => ({ result: { data: [], nextCursor: null } }),
+  })
+  using db = openHistoryProjection(fixture.directory)
+  db.exec(`CREATE TABLE thread_items (thread_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
+      created_at_ms INTEGER NOT NULL, item_type TEXT NOT NULL, completed_at_ms INTEGER,
+      PRIMARY KEY (thread_id, rollout_ordinal));`)
+  function append(thread, ordinal, time, type, completion = null) {
+    db.exec('BEGIN')
+    db.prepare('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?)').run(thread, ordinal, time, type, completion)
+    db.prepare(`INSERT OR REPLACE INTO thread_history_projection_state VALUES (?, ?, ?)`)
+      .run(thread, ordinal + 1, ordinal + 1)
+    db.exec('COMMIT')
+  }
+  const now = Date.now()
+  append('background', 1, now - 60_000, 'agentMessage')
+  assert.equal((await fixture.get('/api/codex/catalog?fresh=1')).status, 200)
+  const beforeWatch = Date.now()
+  append('before-watch', 1, beforeWatch, 'agentMessage')
+  const watch = async () => {
+    const response = await fixture.get('/api/codex/watch?scope=catalog', { signal: t.signal })
+    const reader = response.body.getReader()
+    assert.match(await readSseFrame(reader), /catalog-ready/)
+    return reader
+  }
+  const readActivity = async reader => {
+    const data = JSON.parse((await readSseFrame(reader)).slice(6))
+    assert.equal(data.type, 'activity')
+    return Object.fromEntries(data.entries)
+  }
+  const first = await watch()
+  assert.deepEqual(await readActivity(first), { 'before-watch': beforeWatch })
+  const activeTime = Date.now()
+  append('background', 2, activeTime + 10, 'reasoning')
+  append('new-projection', 1, now - 50_000, 'userMessage')
+  append('other', 1, activeTime + 20, 'userMessage')
+  assert.deepEqual(await readActivity(first), { other: activeTime + 20 })
+  await first.cancel()
+
+  append('background', 3, now - 5_000, 'agentMessage', activeTime + 30)
+  const resumed = await watch()
+  assert.deepEqual(await readActivity(resumed), { 'before-watch': beforeWatch, other: activeTime + 20, background: activeTime + 30 })
+  assert.equal(fixture.messages.some(({ method }) => method === 'thread/resume' || method === 'thread/items/list'), false)
+  await resumed.cancel()
+})
+
 test('新会话只在首发时创建，回执丢失可按原生队列确认', async t => {
   let thread
   let queued
@@ -4286,11 +4333,13 @@ test('新回执在它对应的历史增量之后才进入会话阅读面', { tim
   const reader = response.body.getReader()
   const read = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6))
   assert.equal((await read()).type, 'snapshot')
-  turn = { ...turn, status: 'completed', items: [{ id: 'answer', type: 'agentMessage', text: '最新回复' }] }
+  const replyTime = Date.now()
+  turn = { ...turn, status: 'completed', items: [{ id: 'answer', type: 'agentMessage', text: '最新回复', completedAtMs: replyTime }] }
   fixture.broadcast({ method: 'thread/readState/changed', params: { threadId, readState: receipt } })
   const change = await read()
   assert.equal(change.type, 'change')
   assert.equal(change.items[0].id, 'answer')
+  assert.equal(change.activityAt, replyTime)
   assert.deepEqual(await read(), { type: 'reading-receipt', readState: receipt })
   await reader.cancel()
 })
@@ -4318,6 +4367,13 @@ test('侧栏独立接收会话与项目增量，无需打开任何会话', { tim
   fixture.broadcast({ method: 'project/changed', params: { projectId: project.id, changeType: 'updated' } })
   assert.deepEqual(await read(), { type: 'thread', id: thread.id, thread, workspacePaths: {} })
   assert.deepEqual(await read(), { type: 'projects', projects: [project, previousProject], workspacePaths: {} })
+  const waiting = { method: 'thread/status/changed', params: { threadId: thread.id,
+    status: { type: 'active', activeFlags: ['waitingOnApproval'] } } }
+  const sentAt = Date.now()
+  fixture.broadcast(waiting)
+  const request = await read()
+  assert.deepEqual(request.notification, waiting)
+  assert.ok(request.activityAt >= sentAt && request.activityAt <= Date.now())
   fixture.broadcast({ method: 'thread/deleted', params: { threadId: thread.id } })
   assert.deepEqual(await read(), { type: 'thread', id: thread.id, thread: null })
   assert.equal(fixture.messages.some(message => ['thread/list', 'thread/turns/list', 'thread/resume'].includes(message.method)), false)

@@ -709,7 +709,10 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         if (frame.onlyIfLoaded && !transcript.getTurn(frame.turn.id)) return
         await updateTurn(frame.turn, frame.items)
         publish()
-        if (!lifetime.aborted) publishState()
+        if (!lifetime.aborted) {
+          if (frame.activityAt) catalog?.recordActivity?.([[thread.id, frame.activityAt]])
+          publishState()
+        }
       } else if (frame.type === 'notification') {
         const { method, params } = frame.notification
         if (method === 'thread/started' && params.thread?.id === thread.id) {

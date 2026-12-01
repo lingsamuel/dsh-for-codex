@@ -1,5 +1,6 @@
 import { codexSqliteHome, openCodexReader } from './app-server.mjs'
 import { readCatalogEvent } from './catalog-events.mjs'
+import { createCatalogActivityMonitor } from './catalog-activity.mjs'
 import { watchNativeHistory } from './history-watch.mjs'
 import { createHistoryTail, readItemTail, readThreadTurns } from './live-history.mjs'
 import { createRolloutFacts } from './rollout-facts.mjs'
@@ -23,11 +24,24 @@ const catalogMethods = new Set([
 ])
 const goalMethods = new Set(['thread/goal/updated', 'thread/goal/cleared'])
 
+/** 已连接会话也用实时历史的原生时间推进排序，兼容不提供分页索引的历史。 */
+function dialogueActivityTime(turn, items, watchingSince) {
+  let latest = 0
+  for (const item of items) {
+    const time = item.type === 'userMessage' ? item.startedAtMs ?? turn.startedAt * 1000
+      : item.type === 'agentMessage' ? item.completedAtMs ?? item.startedAtMs ?? turn.completedAt * 1000 : undefined
+    if (time >= watchingSince && time > latest) latest = time
+  }
+  return latest
+}
+
 /** 每个批次沿用 change 帧。终态只随本轮最后一个批次或随后的空批次发送。 */
-function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage) {
+function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage, watchingSince) {
   const { status, completedAt, durationMs, error, ...ongoing } = turn
   const initial = !onlyIfLoaded && status && status !== 'inProgress' ? ongoing : turn
-  const prefixFor = fields => `data: ${JSON.stringify({ type: 'change', turn: fields, ...(onlyIfLoaded && { onlyIfLoaded }) }).slice(0, -1)},"items":[`
+  const activityAt = dialogueActivityTime(turn, items, watchingSince)
+  const prefixFor = fields => `data: ${JSON.stringify({ type: 'change', turn: fields, ...(onlyIfLoaded && { onlyIfLoaded }),
+    ...(activityAt > 0 && { activityAt }) }).slice(0, -1)},"items":[`
   const prefix = prefixFor(initial)
   const suffix = ']}\n\n'
   const overhead = Buffer.byteLength(prefix) + suffix.length
@@ -61,11 +75,13 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage) {
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
   watchTitleHistory) {
   const watchNativeUnread = createNativeUnreadMonitor()
+  const watchCatalogActivity = createCatalogActivityMonitor()
   return {
     path: subscriptionPaths.codex,
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch(request) {
+      const watchingSince = Date.now()
       const params = new URL(request.url).searchParams
       const threadId = params.get('threadId')
       const catalog = params.get('scope') === 'catalog'
@@ -240,7 +256,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
                   const isCurrent = () => !reset && !signal.aborted
                   const complete = isCurrent() && await tail.readChanges(async (update, lastPage) => {
                     if (!isCurrent()) return false
-                    for (const bytes of historyChangeFrames(update, lastPage)) {
+                    for (const bytes of historyChangeFrames(update, lastPage, watchingSince)) {
                       await writeHistory(bytes)
                       signal.throwIfAborted()
                       if (reset) return false
@@ -288,14 +304,14 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               return
             }
             // 原生单条大通知仍可处理，等待队列不能叠加更多数据。
-            pendingNotifications.push({ message, bytes })
+            pendingNotifications.push({ message, bytes, receivedAt: Date.now() })
             pendingBytes += bytes
           }
 
           function takeNotification() {
-            const { message, bytes } = pendingNotifications.shift()
-            pendingBytes -= bytes
-            return message
+            const entry = pendingNotifications.shift()
+            pendingBytes -= entry.bytes
+            return entry
           }
 
           async function readCatalogUpdates() {
@@ -304,7 +320,8 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
             try {
               while (!signal.aborted && pendingNotifications.length) {
                 try {
-                  const update = await readCatalogEvent(takeNotification(), connection.request)
+                  const { message, receivedAt } = takeNotification()
+                  const update = await readCatalogEvent(message, connection.request, receivedAt)
                   if (update) send(update)
                 } catch (error) {
                   // 实体可能在读回前已删除，紧随其后的删除事件仍会同步目录。
@@ -398,7 +415,10 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
             if (fromCursor === itemCursor) checkpoint(itemCursor)
             else wake()
             questionObserver?.update(thread.status)
-            while (pendingNotifications.length) notify(takeNotification())
+            while (pendingNotifications.length) {
+              const { message, bytes } = takeNotification()
+              notify(message, bytes)
+            }
             await writing
             signal.throwIfAborted()
           }
@@ -418,6 +438,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
                 void readCatalogUpdates()
                 if (observeAccountQuota) updateAccountQuota = observeAccountRateLimits(connection.request, send, signal)
                 watchNativeUnread(sqliteHome, send, signal)
+                watchCatalogActivity(sqliteHome, send, signal)
                 if (observeBackgroundTerminals) backgroundTerminals?.watch(send, signal)
                 await connection.closed
                 return
